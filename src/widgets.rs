@@ -1,7 +1,7 @@
 //! Buttons, switches and the window frame.
 
 use crate::theme::{bold, Pal, DANGER, INK};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Rect, Response, RichText, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Color32, CursorIcon, FontId, Rect, Response, RichText, Sense, Stroke, Ui};
 
 pub fn primary(ui: &mut Ui, p: &Pal, label: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(label).font(bold(14.0)).color(INK)).fill(p.accent).stroke(Stroke::NONE).min_size(vec2(0.0, 40.0)))
@@ -148,8 +148,4 @@ pub fn window_edges(ctx: &egui::Context, p: &Pal) {
     if ctx.input(|i| i.pointer.primary_pressed()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
     }
-}
-
-pub fn centre_text(ui: &Ui, r: Rect, text: &str, size: f32, c: Color32) {
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(size), c);
 }

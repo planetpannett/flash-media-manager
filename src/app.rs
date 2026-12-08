@@ -110,13 +110,10 @@ pub struct App {
     posters: Posters,
     theme_at: Instant,
     auto_dark: bool,
-    #[cfg(feature = "shots")]
-    shot: usize,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
-        let ctx = cc.egui_ctx.clone();
+    pub fn new(ctx: egui::Context, settings: Settings) -> Self {
         theme::fonts(&ctx);
         let pal = theme::palette(is_dark(settings.mode), settings.accent);
         theme::apply(&ctx, &pal);
@@ -159,12 +156,7 @@ impl App {
             theme_at: Instant::now(),
             auto_dark: is_dark(Mode::Auto),
             settings,
-            #[cfg(feature = "shots")]
-            shot: 0,
         };
-        if cfg!(feature = "shots") {
-            return a;
-        }
         if ready {
             a.refresh();
         }
@@ -366,7 +358,7 @@ impl App {
         let mut rows: Vec<usize> = (0..d.items.len())
             .filter(|&n| {
                 let i = &d.items[n];
-                self.lib.map_or(true, |l| i.lib == l)
+                self.lib.is_none_or(|l| i.lib == l)
                     && match self.tab {
                         Tab::Never => i.plays == 0,
                         Tab::Watched => i.plays > 0,
@@ -629,7 +621,9 @@ impl App {
                     for ((col, ..), (x, w)) in COLS.iter().zip(&spots) {
                         let c = Rect::from_min_size(r.min + vec2(*x, 0.0), vec2(*w, row_h));
                         let f = FontId::proportional(14.0);
-                        let mut put = |t: &str| drop(widgets::cell(ui, c, t, f.clone(), p.dim));
+                        let put = |t: &str| {
+                            widgets::cell(ui, c, t, f.clone(), p.dim);
+                        };
                         match col {
                             Col::Title => {
                                 let y = if it.year > 0 { 42.0 } else { 0.0 };
@@ -645,7 +639,9 @@ impl App {
                             Col::Audio => put(&it.audio),
                             Col::Channels => put(&it.channels),
                             Col::Plays => put(&it.plays.to_string()),
-                            Col::Last => drop(widgets::cell(ui, c, &last(it), f, if it.plays == 0 { p.accent_text } else { p.dim })),
+                            Col::Last => {
+                                widgets::cell(ui, c, &last(it), f, if it.plays == 0 { p.accent_text } else { p.dim });
+                            }
                             Col::Manager => put(manager(it)),
                         }
                     }
@@ -870,6 +866,12 @@ fn sort_title(t: &str) -> String {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+}
+
+impl App {
+    fn frame(&mut self, ctx: &egui::Context) {
         self.poll();
         self.posters.tick(ctx);
         // Auto mode follows Windows while the app is open.
@@ -934,73 +936,9 @@ impl eframe::App for App {
             });
         self.warning(ctx);
         widgets::window_edges(ctx, &p);
-        #[cfg(feature = "shots")]
-        self.take_shots(ctx);
     }
 }
 
-/// Steps through the screens with pretend data, saving a picture of each.
-#[cfg(feature = "shots")]
-impl App {
-    fn take_shots(&mut self, ctx: &egui::Context) {
-        const NAMES: [&str; 9] = ["list", "delete", "everything", "posters", "settings", "light", "light-settings", "narrow", "narrow-settings"];
-        ctx.request_repaint();
-        let (n, f) = (self.shot / 20, self.shot % 20);
-        if n >= NAMES.len() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        if f == 0 {
-            match n {
-                0 => {
-                    self.settings = Settings { mode: Mode::Dark, ..Default::default() };
-                    self.data = crate::demo::data();
-                    (self.loaded, self.dirty, self.show_settings) = (true, true, false);
-                }
-                1 => {
-                    self.selected = ["0", "5"].map(String::from).into();
-                    self.ask();
-                }
-                2 => {
-                    self.asking = None;
-                    self.tab = Tab::All;
-                    self.changed();
-                    self.settings.view = View::Compact;
-                    self.selected = ["2"].map(String::from).into();
-                }
-                3 => {
-                    self.tab = Tab::Never;
-                    self.dirty = true;
-                    self.settings.view = View::Posters;
-                }
-                4 => {
-                    self.show_settings = true;
-                    self.draft.plex = Server { url: "http://server:32400".into(), key: "example".into() };
-                    self.tests.insert(Service::Plex, Ok("Connected, 4 libraries".into()));
-                    self.tests.insert(Service::Sonarr, Err("Nothing answered at that address. Check the port, and that it's running".into()));
-                }
-                5 => {
-                    (self.show_settings, self.settings.view, self.settings.mode, self.settings.accent) = (false, View::List, Mode::Light, 1);
-                    self.error = "Sonarr: The token or API key was refused. Its titles can't be deleted until this is fixed.".into();
-                }
-                6 => self.show_settings = true,
-                7 => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(860.0, 560.0)));
-                    (self.show_settings, self.settings.mode) = (false, Mode::Dark);
-                    self.error.clear();
-                }
-                _ => self.show_settings = true,
-            }
-        }
-        if f == 12 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
-        }
-        let img = ctx.input(|i| i.raw.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
-        if let Some(i) = img {
-            let bytes: Vec<u8> = i.pixels.iter().flat_map(|c| c.to_array()).collect();
-            let dir = std::env::var("FMM_SHOTS").unwrap_or_else(|_| ".".into());
-            image::save_buffer(format!("{dir}/{}.png", NAMES[n]), &bytes, i.size[0] as u32, i.size[1] as u32, image::ExtendedColorType::Rgba8).unwrap();
-        }
-        self.shot += 1;
-    }
-}
+#[cfg(test)]
+#[path = "ui_test.rs"]
+mod ui_test;

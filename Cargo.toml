@@ -15,10 +15,6 @@ path = "src/main.rs"
 members = ["setup"]
 exclude = ["core"]
 
-[features]
-# Pretend data and automatic screenshots, for checking the design. Never in the installer.
-shots = []
-
 [dependencies]
 fmm-core = { path = "core" }
 eframe = "=0.29.1"

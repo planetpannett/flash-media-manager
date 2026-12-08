@@ -1,8 +1,8 @@
 // Hide the console window on Windows.
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod app;
-#[cfg(feature = "shots")]
+#[cfg(test)]
 mod demo;
 mod platform;
 mod posters;
@@ -29,7 +29,7 @@ fn main() {
         centered: true,
         ..Default::default()
     };
-    if let Err(e) = eframe::run_native("Flash Media Manager", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, settings))))) {
+    if let Err(e) = eframe::run_native("Flash Media Manager", options, Box::new(|cc| Ok(Box::new(app::App::new(cc.egui_ctx.clone(), settings))))) {
         fmm_core::log::write(&format!("The window couldn't open: {e}"));
     }
 }

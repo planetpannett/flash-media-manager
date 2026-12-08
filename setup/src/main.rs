@@ -59,7 +59,6 @@ mod win {
     use winreg::RegKey;
 
     pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     #[link(name = "user32")]
     extern "system" {
@@ -110,10 +109,12 @@ mod win {
             .map_err(|e| e.to_string())
     }
 
-    pub fn run_detached(program: &str, args: &[&str]) {
+    /// `args` is passed exactly as written, as cmd.exe has its own quoting rules.
+    pub fn run_detached(program: &str, args: &str) {
         let _ = Command::new(program)
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .raw_arg(args)
+            .current_dir(std::env::temp_dir())
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
 
@@ -179,7 +180,7 @@ mod win {
     pub fn run_wait(_p: &str, _a: &[&str]) -> Result<i32, String> {
         Ok(0)
     }
-    pub fn run_detached(_p: &str, _a: &[&str]) {}
+    pub fn run_detached(_p: &str, _a: &str) {}
     pub fn detect() -> Option<Previous> {
         None
     }
@@ -319,15 +320,16 @@ fn uninstall(quiet: bool) {
     let _ = std::fs::remove_file(desktop_lnk());
     win::delete_uninstall_key();
     let _ = std::fs::remove_file(&exe);
-    // This program is still running, so remove the folder a moment after it exits.
-    let cmd = format!(
-        "ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{}\"",
-        dir.display()
-    );
-    win::run_detached("cmd.exe", &["/c", cmd.as_str()]);
     if !quiet {
         win::message("Flash Media Manager has been removed.", "Flash Media Manager", 0x40);
     }
+    // This program is still running, so remove it and its folder a moment
+    // after it exits. The folder only goes if nothing else is in it.
+    let cmd = format!(
+        "/d /c \"ping 127.0.0.1 -n 3 > nul & del /f /q \"{0}\\FlashMediaManagerSetup.exe\" & rmdir \"{0}\"\"",
+        dir.display()
+    );
+    win::run_detached("cmd.exe", &cmd);
 }
 
 // ---------------------------------------------------------------------------
@@ -543,7 +545,7 @@ impl Wizard {
                 ui.add(egui::Image::new(egui::load::SizedTexture::new(t.id(), vec2(40.0, 40.0))));
             }
             ui.vertical(|ui| {
-                ui.label(RichText::new("Flash Media Manager").font(bold(15.0)));
+                ui.label(RichText::new("Flash Media Manager").font(bold(12.5)));
                 ui.label(RichText::new(format!("Version {VERSION}")).color(MUTED).size(12.0));
             });
         });
