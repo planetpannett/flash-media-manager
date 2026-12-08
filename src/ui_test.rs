@@ -83,6 +83,12 @@ impl Window {
         self.click_at(at);
     }
 
+    /// Click a line in the left-hand menu.
+    fn menu(&mut self, t: &str) {
+        let at = self.see().iter().find(|x| x.text == t && x.rect.left() < 60.0).unwrap_or_else(|| panic!("can't see {t:?}")).rect.center();
+        self.click_at(at);
+    }
+
     /// Tick the box on the row with this title.
     fn tick(&mut self, title: &str) {
         let r = self.see().iter().find(|x| x.text == title).unwrap_or_else(|| panic!("can't see {title:?}")).rect;
@@ -145,9 +151,9 @@ fn click_through() {
     s.click("Watched");
     assert!(s.has("4 titles watched") && s.has("6 Dec 2026"), "dates show in the Watched tab");
     s.click("Everything");
-    s.click("Anime");
+    s.menu("Anime");
     assert!(s.has("3 titles, using"));
-    s.click("All libraries");
+    s.menu("All libraries");
     s.click("Never watched");
     s.click("Channels");
     assert_eq!(s.app.data.items[s.app.rows[0]].channels, "7.1");
@@ -158,9 +164,9 @@ fn click_through() {
     s.tick("The Salt Road");
     s.tick("The Last Signal Box");
     assert_eq!(s.app.selected.len(), 1, "a title that isn't linked can't be ticked");
-    s.click("Anime");
+    s.menu("Anime");
     assert!(s.app.selected.is_empty(), "changing library clears the ticks");
-    s.click("All libraries");
+    s.menu("All libraries");
 
     // Deleting: nothing happens without confirming
     s.tick("The Salt Road");
@@ -184,7 +190,7 @@ fn click_through() {
     s.click("Dismiss");
 
     // Settings
-    s.click("Settings");
+    s.menu("Settings");
     s.click("Light");
     assert!(!s.app.pal.dark);
     s.click("Purple");
@@ -198,6 +204,6 @@ fn click_through() {
     assert!(saved.accent == 3 && saved.view == View::Posters && saved.mode == Mode::Light && !saved.logs);
     s.click("Save connections");
     assert!(s.has("Saved"));
-    s.click("All libraries");
+    s.menu("All libraries");
     assert!(s.has("Never watched") && !s.has("Managed by"));
 }
