@@ -74,6 +74,8 @@ fn plex_server() -> (String, Log) {
                 film(15, "Home Video", 2016, "local://15", "D:\\\\Films\\\\Home\\\\a.mkv", ""),
                 film(17, "Twin", 2005, "tmdb://507", "D:\\\\Films\\\\Twin (2005)\\\\a.mkv", ""),
                 film(18, "Twin", 2005, "tmdb://507", "D:\\\\Films\\\\Twin (2005)\\\\cut.mkv", ""),
+                film(19, "Swat", 2003, "tmdb://508", "D:\\\\Films\\\\Swat (2003)\\\\SWAT.1080p.mkv", ""),
+                film(20, "Dots", 2004, "tmdb://509", "D:\\\\Films\\\\Dots\\\\a.mkv", ""),
                 film(16, "Same Name", 2001, "tmdb://506", "D:\\\\Films\\\\Same Name (2001)\\\\a.mkv", ""),
             ]),
             "/library/sections/3/all?type=1" => {
@@ -142,6 +144,8 @@ const RADARR: &str = r#"[
  {"id":2,"tmdbId":502,"path":"/movies/Seen By Key (2019)","sizeOnDisk":1},
  {"id":4,"tmdbId":504,"imdbId":"tt0000504","path":"D:\\Films\\Owner Watched (2017)"},
  {"id":6,"tmdbId":506,"path":"F:\\Other\\Different Folder"},
+ {"id":9,"tmdbId":508,"path":"/films/Elsewhere","movieFile":{"relativePath":"swat.1080p.mkv"}},
+ {"id":10,"tmdbId":509,"path":"/films/Dots..."},
  {"id":8,"tmdbId":507,"path":"D:\\Films\\Twin (2005)"}]"#;
 const SONARR: &str = r#"[{"id":7,"tvdbId":701,"path":"/data/tv/Show 21","statistics":{"sizeOnDisk":300}}]"#;
 
@@ -162,7 +166,7 @@ fn loads_matches_and_deletes() {
     let (s, rl, sl) = servers();
     let d = load(&s, &|_| {}).unwrap();
     assert_eq!(d.libraries.iter().map(|l| l.title.as_str()).collect::<Vec<_>>(), ["Films", "Anime", "4K Films"]);
-    assert_eq!(d.items.len(), 11);
+    assert_eq!(d.items.len(), 13);
     assert_eq!(d.since, 1650000000);
     assert!(d.notes.is_empty(), "{:?}", d.notes);
     let get = |k: &str| d.items.iter().find(|i| i.key == k).unwrap();
@@ -188,6 +192,10 @@ fn loads_matches_and_deletes() {
     assert_eq!(id("15"), None);
     assert_eq!(id("16"), None, "right film, different folder");
     assert_eq!((id("17"), id("18")), (None, None), "two editions in one folder");
+    assert_eq!((id("19"), id("20")), (Some(9), Some(10)), "same file name; Windows drops trailing dots");
+    for (k, w) in [("15", "no TMDB ID"), ("16", "different folder, F:"), ("17", "more than one copy"), ("22", "Not in Sonarr")] {
+        assert!(get(k).why.contains(w), "{k}: {}", get(k).why);
+    }
     assert_eq!(id("21"), Some(7));
     assert_eq!(id("22"), None);
 
@@ -216,7 +224,9 @@ fn arr_problem_only_turns_off_deleting() {
     std::mem::swap(&mut s.sonarr, &mut s.radarr);
     let d = load(&s, &|_| {}).unwrap();
     assert!(d.items.iter().all(|i| i.link.is_none()));
-    assert!(d.notes[0].contains("That's Sonarr, not Radarr"));
+    assert!(d.notes[0].contains("That's Sonarr, not Radarr") && d.items[0].why == "Radarr couldn't be read");
+    s.radarr.url.clear();
+    assert!(load(&s, &|_| {}).unwrap().items[0].why.contains("isn't set up"));
 }
 
 #[test]

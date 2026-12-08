@@ -15,6 +15,51 @@ pub fn danger(ui: &mut Ui, label: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(label).font(bold(14.0)).color(Color32::WHITE)).fill(DANGER).stroke(Stroke::NONE).min_size(vec2(0.0, 40.0)))
 }
 
+/// A greyed-out button.
+pub fn off(ui: &mut Ui, p: &Pal, label: &str) {
+    let b = egui::Button::new(RichText::new(label).font(bold(14.0)).color(p.dim)).fill(p.seg).min_size(vec2(0.0, 40.0));
+    ui.add_enabled(false, b);
+}
+
+/// Choices with a boxed number under each. Returns true when it changes.
+pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, p: &Pal, value: &mut T, options: &[(T, &str)], counts: Option<[usize; 3]>) -> bool {
+    let mut changed = false;
+    let h = if counts.is_some() { 56.0 } else { 34.0 };
+    egui::Frame::none().fill(p.seg).rounding(10.0).inner_margin(egui::Margin::same(4.0)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (n, (v, label)) in options.iter().enumerate() {
+                let on = value == v;
+                let c = if on { p.text } else { p.soft };
+                let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.0), c);
+                let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 32.0, h), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, *label));
+                let pt = ui.painter();
+                if on {
+                    pt.rect_filled(r, 7.0, p.on);
+                }
+                if resp.has_focus() {
+                    pt.rect_stroke(r, 7.0, Stroke::new(1.5_f32, p.accent_text));
+                }
+                let y = if counts.is_some() { r.top() + 6.0 } else { r.center().y - g.size().y / 2.0 };
+                pt.galley(pos2(r.center().x - g.size().x / 2.0, y), g, c);
+                if let Some(k) = counts {
+                    let (c, line) = if on { (p.accent_text, p.accent_text) } else { (p.soft, p.line) };
+                    let g = pt.layout_no_wrap(k.get(n).copied().unwrap_or(0).to_string(), FontId::proportional(13.0), c);
+                    let b = Rect::from_center_size(pos2(r.center().x, r.bottom() - 16.0), vec2((g.size().x + 14.0).max(24.0), 21.0));
+                    pt.rect_stroke(b, 5.0, Stroke::new(1.0_f32, line));
+                    pt.galley(b.center() - g.size() / 2.0, g, c);
+                }
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !on {
+                    *value = *v;
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
+}
+
 /// A row of choices where one is picked. Returns true when it changes.
 pub fn segments<T: PartialEq + Copy>(ui: &mut Ui, p: &Pal, value: &mut T, options: &[(T, &str)]) -> bool {
     let mut changed = false;

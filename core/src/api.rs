@@ -156,6 +156,7 @@ fn plex_item(m: &Json, lib: usize, kind: Kind) -> Item {
         ids,
         files: md.files,
         link: None,
+        why: String::new(),
     }
 }
 
@@ -299,6 +300,7 @@ fn arr_item(j: &Json) -> ArrItem {
         id: j.get("id").int(),
         ids: Ids { tmdb: j.get("tmdbId").int(), tvdb: j.get("tvdbId").int(), imdb: j.get("imdbId").text() },
         path: j.get("path").text(),
+        file: j.get("movieFile").get("relativePath").text(),
         size: j.get("sizeOnDisk").int().max(j.get("statistics").get("sizeOnDisk").int()).max(0) as u64,
     }
 }
@@ -399,13 +401,18 @@ pub fn load(s: &Servers, step: &dyn Fn(String)) -> Result<Data, String> {
         data.notes.push("Tautulli's history is empty, so most titles will look unwatched.".into());
     }
     for (m, kind, server) in [(Manager::Radarr, Kind::Movie, &s.radarr), (Manager::Sonarr, Kind::Show, &s.sonarr)] {
+        let mut unlinked = |why: String| data.items.iter_mut().filter(|i| i.kind == kind).for_each(|i| i.why = why.clone());
         if !server.is_set() {
+            unlinked(format!("{} isn't set up in Settings", m.name()));
             continue;
         }
         step(format!("Reading {}", m.name()));
         match arr_list(server, m) {
             Ok(list) => link(&mut data.items, kind, &list),
-            Err(e) => data.notes.push(format!("{}: {e}. Its titles can't be deleted until this is fixed.", m.name())),
+            Err(e) => {
+                unlinked(format!("{} couldn't be read", m.name()));
+                data.notes.push(format!("{}: {e}. Its titles can't be deleted until this is fixed.", m.name()));
+            }
         }
     }
     log::write(&format!(
@@ -416,5 +423,16 @@ pub fn load(s: &Servers, step: &dyn Fn(String)) -> Result<Data, String> {
         data.items.iter().filter(|i| i.plays == 0).count(),
         data.items.iter().filter(|i| i.link.is_some()).count()
     ));
+    // Say in the log why titles weren't matched.
+    let mut why: HashMap<&str, usize> = HashMap::new();
+    for i in data.items.iter().filter(|i| i.link.is_none()) {
+        *why.entry(i.why.split(',').next().unwrap_or("")).or_default() += 1;
+    }
+    for (w, n) in why {
+        log::write(&format!("Not linked: {n} titles. {w}"));
+    }
+    for i in data.items.iter().filter(|i| i.why.contains("different folder")).take(5) {
+        log::write(&format!("  {}: {}. Plex: {}", i.title, i.why, i.files.first().map_or("", |f| f)));
+    }
     Ok(data)
 }

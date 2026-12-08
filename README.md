@@ -12,8 +12,8 @@
 
 - **Lists every film and TV library on your Plex server**, using the names you gave them. Music and photo libraries are left out.
 - **Shows what's never been watched**, by anyone, using Tautulli's history.
-- **Columns** for size, video codec, audio codec, channels (5.1, Stereo and so on), plays, the date last watched and whether Sonarr or Radarr looks after it. Click a heading to sort.
-- **Deletes properly.** Tick titles and the app removes them from Sonarr or Radarr and deletes the files, after a warning that lists exactly what will go.
+- **Columns** for size, video codec, audio codec, channels (5.1, Stereo and so on), plays, the date last watched and whether Sonarr or Radarr looks after it. Click a heading to sort. Right-click it to choose which codecs, years or libraries to show.
+- **Deletes properly.** Tick titles and the app removes them from Sonarr or Radarr and deletes the files, after a warning that lists exactly what will go. A progress window shows each one being deleted, and you can stop partway.
 - **Settings:** Auto, Dark or Light mode, list, compact or poster view, accent colours, a test for each connection, updates and logs.
 
 ## Install
@@ -39,7 +39,7 @@ Sonarr and Radarr are optional. Without them you can look but not delete.
 
 ## How titles are matched
 
-- **To Sonarr and Radarr:** by TVDB, TMDB or IMDb ID, never by name, and the folder has to match too. If two copies could be mistaken for each other, neither can be deleted from the app. These show as "Not linked".
+- **To Sonarr and Radarr:** by TVDB, TMDB or IMDb ID, never by name, and the folder has to match too. If two copies could be mistaken for each other, neither can be deleted from the app. These show as "Not linked". Point at it to see why.
 - **To Tautulli:** by Plex's own key, and by name as well, because Plex gives a title a new key when its files are replaced.
 - **Just before deleting**, the app checks that the entry in Sonarr or Radarr is still the same title.
 

@@ -67,6 +67,8 @@ pub struct Item {
     /// Where Plex finds the files (one per folder is enough).
     pub files: Vec<String>,
     pub link: Option<Link>,
+    /// Why there's no link, in words.
+    pub why: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -86,6 +88,8 @@ pub struct ArrItem {
     pub ids: Ids,
     pub path: String,
     pub size: u64,
+    /// The film's file name in Radarr.
+    pub file: String,
 }
 
 /// Titles compared without case, spaces or punctuation.
@@ -112,23 +116,31 @@ pub fn read_guid(g: &str, ids: &mut Ids) {
 }
 
 fn parts(p: &str) -> Vec<String> {
-    p.split(['/', '\\']).filter(|s| !s.is_empty()).map(|s| s.to_lowercase()).collect()
+    // Compared without punctuation: Windows drops the last dot of "S.W.A.T.", for one.
+    p.split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .map(|s| match norm(s) {
+            n if n.is_empty() => s.to_lowercase(),
+            n => n,
+        })
+        .collect()
 }
 
-/// How well a Sonarr/Radarr folder matches a file in Plex.
-/// 2: the file is inside that folder. 1: same folder name, different drive or
-/// share (as when one of them runs in Docker). 0: a different copy.
-fn path_match(folder: &str, files: &[String]) -> u8 {
-    let dir = parts(folder);
-    let Some(last) = dir.last() else { return 0 };
-    let mut best = 0;
-    for f in files {
+/// How well a Sonarr/Radarr entry matches the files in Plex.
+/// 2: the file is inside that folder. 1: same folder name, file name or exact
+/// size, on a different drive or share (as when one of them runs in Docker).
+/// 0: a different copy.
+fn same_files(a: &ArrItem, it: &Item) -> u8 {
+    let dir = parts(&a.path);
+    let name = parts(&a.file).pop().unwrap_or_default();
+    let mut best = u8::from(a.size > 0 && a.size == it.size);
+    for f in &it.files {
         let f = parts(f);
-        let Some((_, dirs)) = f.split_last() else { continue };
-        if dirs.starts_with(&dir) {
+        let Some((file, dirs)) = f.split_last() else { continue };
+        if !dir.is_empty() && dirs.starts_with(&dir) {
             return 2;
         }
-        if dirs.contains(last) {
+        if dir.last().is_some_and(|l| dirs.contains(l)) || (!name.is_empty() && *file == name) {
             best = 1;
         }
     }
@@ -152,11 +164,20 @@ pub fn link(items: &mut [Item], kind: Kind, arr: &[ArrItem]) {
     let mut claims: HashMap<i64, Vec<(usize, u8)>> = HashMap::new();
     for (n, it) in items.iter_mut().enumerate().filter(|(_, i)| i.kind == kind) {
         it.link = None;
+        it.why = String::new();
         let m = main(&it.ids);
+        if m == 0 && it.ids.imdb.is_empty() {
+            it.why = format!("Plex has no {} ID for it", if kind == Kind::Movie { "TMDB" } else { "TVDB" });
+            continue;
+        }
         let found = if m > 0 { by_main.get(&m) } else { by_imdb.get(it.ids.imdb.as_str()) };
-        let Some(a) = found else { continue };
-        let q = path_match(&a.path, &it.files);
+        let Some(a) = found else {
+            it.why = format!("Not in {}", manager.name());
+            continue;
+        };
+        let q = same_files(a, it);
         if q == 0 {
+            it.why = format!("{} has it in a different folder, {}", manager.name(), a.path);
             continue;
         }
         it.link = Some(Link { manager, id: a.id, check_id: main(&a.ids), size: a.size });
@@ -170,6 +191,7 @@ pub fn link(items: &mut [Item], kind: Kind, arr: &[ArrItem]) {
         for &(n, q) in c {
             if q < 2 || certain != 1 {
                 items[n].link = None;
+                items[n].why = format!("Plex has more than one copy for the same {} entry", manager.name());
             }
         }
     }

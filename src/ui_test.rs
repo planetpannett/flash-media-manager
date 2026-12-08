@@ -70,7 +70,11 @@ impl Window {
     }
 
     fn click_at(&mut self, pos: egui::Pos2) {
-        let b = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        self.press(pos, PointerButton::Primary);
+    }
+
+    fn press(&mut self, pos: egui::Pos2, button: PointerButton) {
+        let b = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
         self.step(vec![Event::PointerMoved(pos)]);
         self.step(vec![b(true)]);
         self.step(vec![b(false)]);
@@ -140,6 +144,14 @@ fn every_page_fits() {
         s.app.selected = ["0", "5", "11"].map(String::from).into();
         s.app.ask();
         bad.extend(s.report("warning", false).into_iter().filter(|_| wide));
+        let row = |k: &str, t: &str, r| (k.to_string(), t.to_string(), 1 << 36, "Radarr", r);
+        s.app.asking = None;
+        s.app.deleting = Some(Deleting {
+            list: vec![row("a", "One", Some(Ok(()))), row("b", "Two", Some(Err("Nothing answered at that address. Check the port, and that it's running".into()))), row("c", "Under the Ice Shelf and Other Very Long Documentary Titles That Go On", None), row("d", "Four", None)],
+            over: false,
+            stop: Default::default(),
+        });
+        bad.extend(s.report("progress", false).into_iter().filter(|_| wide));
     }
     assert!(bad.is_empty(), "\n{}", bad.join("\n"));
 }
@@ -163,7 +175,13 @@ fn click_through() {
     // Ticking
     s.tick("The Salt Road");
     s.tick("The Last Signal Box");
-    assert_eq!(s.app.selected.len(), 1, "a title that isn't linked can't be ticked");
+    assert_eq!(s.app.selected.len(), 2, "everything can be ticked");
+    assert!(s.has("ticked, 65.4 GB") && s.has("1 can't be deleted from here: Not in Radarr") && s.has("Delete 1 title"));
+    s.click("Clear ticks");
+    assert!(s.has("Delete titles") && !s.has("ticked, "));
+    s.click("Delete titles");
+    assert!(s.app.asking.is_none());
+    s.tick("The Salt Road");
     s.menu("Anime");
     assert!(s.app.selected.is_empty(), "changing library clears the ticks");
     s.menu("All libraries");
@@ -178,16 +196,36 @@ fn click_through() {
     s.click("Delete 2 titles");
     s.click("Delete 2 titles");
     for _ in 0..200 {
-        if s.app.asking.is_none() {
+        if s.app.deleting.as_ref().is_some_and(|d| d.over) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
         s.step(vec![]);
     }
     // There are no servers here, so both fail, stay in the list and say why.
-    assert!(s.app.asking.is_none() && s.app.deleting.is_none());
-    assert!(s.has("Couldn't delete:") && s.app.data.items.len() == 14);
-    s.click("Dismiss");
+    assert!(s.has("0 titles deleted") && s.has("2 titles not deleted") && s.has("Failed") && s.app.data.items.len() == 14);
+    s.click("Done");
+    assert!(s.app.deleting.is_none());
+    s.click("Clear ticks");
+
+    // Column filter
+    let at = s.see().iter().rev().find(|x| x.text == "Video").unwrap().rect.center();
+    s.press(at, PointerButton::Secondary);
+    assert!(s.has("Show all"));
+    s.report("filter", false);
+    s.tick("The Salt Road"); // closes the filter, as it's a click somewhere else
+    assert!(!s.has("Show all"));
+    s.press(at, PointerButton::Secondary);
+    s.click("HEVC");
+    assert!(s.has("Show all") && s.has("5 titles never watched") && s.app.filtered(Col::Video));
+    assert!(s.app.selected.is_empty(), "hidden titles don't stay ticked");
+    s.click("Show all");
+    assert!(s.has("10 titles never watched") && !s.app.filtered(Col::Video));
+    s.click("Show all");
+    assert!(s.has("0 titles never watched"));
+    s.click_at(pos2(700.0, 800.0));
+    s.click("Clear column filters");
+    assert!(s.has("10 titles never watched"));
 
     // Settings
     s.menu("Settings");
@@ -206,4 +244,32 @@ fn click_through() {
     assert!(s.has("Saved"));
     s.menu("All libraries");
     assert!(s.has("Never watched") && !s.has("Managed by"));
+}
+
+/// A list long enough to scroll, like a real server's.
+#[test]
+fn ticks_in_a_long_list() {
+    let mut s = Window::demo(1440.0, 900.0);
+    let one = s.app.data.items[0].clone();
+    for n in 0..3000 {
+        s.app.data.items.push(Item { key: format!("x{n}"), title: format!("Film {n}"), size: one.size * 10 + n, ..one.clone() });
+    }
+    s.app.dirty = true;
+    assert!(s.has("3010 titles"));
+    s.tick("Film 2999");
+    s.tick("Film 2990");
+    assert_eq!(s.app.selected.len(), 2);
+    s.step(vec![Event::PointerMoved(pos2(700.0, 500.0))]);
+    s.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -5000.0), modifiers: Default::default() }]);
+    for _ in 0..30 {
+        s.step(vec![]);
+    }
+    assert!(!s.has("Film 2999") && s.has("ticked, "), "the count stays put while scrolling");
+    let t = s.see().iter().filter(|t| t.text.starts_with("Film ") && t.rect.top() > 300.0).map(|t| t.text.clone()).next().unwrap();
+    s.tick(&t);
+    assert_eq!(s.app.selected.len(), 3);
+    s.app.settings.view = View::Posters;
+    let t = s.see().iter().filter(|t| t.text.starts_with("Film ") && t.clip.contains_rect(t.rect)).map(|t| t.rect.center()).next().unwrap();
+    s.click_at(t);
+    assert_ne!(s.app.selected.len(), 3);
 }

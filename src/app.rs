@@ -11,7 +11,8 @@ use fmm_core::model::{channel_rank, norm, Data, Item, Kind, Link};
 use fmm_core::{log, util};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering as Sync};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,7 +22,7 @@ enum Tab {
     All,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Col {
     Title,
     Library,
@@ -69,10 +70,12 @@ struct Pick {
     link: Link,
 }
 
+/// The progress window while titles are deleted.
 struct Deleting {
-    total: usize,
-    done: usize,
-    failed: Vec<String>,
+    /// Key, title, size, manager, and how it went.
+    list: Vec<(String, String, u64, &'static str, Option<Result<(), String>>)>,
+    over: bool,
+    stop: Arc<AtomicBool>,
 }
 
 pub struct App {
@@ -106,7 +109,16 @@ pub struct App {
     selected: HashSet<String>,
     asking: Option<Vec<Pick>>,
     block: bool,
+    staying: String,
     deleting: Option<Deleting>,
+    /// Values hidden in each column.
+    hide: HashMap<Col, HashSet<String>>,
+    /// The open column filter, where it is, and whether it has only just opened.
+    menu: Option<(Col, egui::Pos2, bool)>,
+    /// Never watched, watched, everything.
+    counts: [usize; 3],
+    /// The connections the list was loaded with.
+    used: Servers,
     posters: Posters,
     theme_at: Instant,
     auto_dark: bool,
@@ -152,7 +164,12 @@ impl App {
             selected: HashSet::new(),
             asking: None,
             block: true,
+            staying: String::new(),
             deleting: None,
+            hide: HashMap::new(),
+            menu: None,
+            counts: [0; 3],
+            used: Servers::default(),
             theme_at: Instant::now(),
             auto_dark: is_dark(Mode::Auto),
             settings,
@@ -184,7 +201,9 @@ impl App {
         self.error.clear();
         self.selected.clear();
         self.loading = Some("Connecting".into());
+        self.menu = None;
         let s = self.settings.servers.clone();
+        self.used = s.clone();
         self.background(move |send| {
             let r = api::load(&s, &|t| send(Msg::Step(t)));
             send(Msg::Loaded(r));
@@ -221,6 +240,22 @@ impl App {
                 self.refresh();
             }
         }
+    }
+
+    /// A connection that passes its test is saved straight away.
+    fn keep(&mut self, s: Service, server: Server) {
+        let v = &mut self.settings.servers;
+        let old = match s {
+            Service::Plex => &mut v.plex,
+            Service::Tautulli => &mut v.tautulli,
+            Service::Sonarr => &mut v.sonarr,
+            Service::Radarr => &mut v.radarr,
+        };
+        if *old != server {
+            *old = server;
+            self.save_settings();
+        }
+        self.saved = self.settings.servers == self.draft;
     }
 
     pub fn check_updates(&mut self, asked: bool) {
@@ -270,6 +305,9 @@ impl App {
                     };
                     // Ignore the answer if the details were changed meanwhile.
                     if *now == server {
+                        if r.is_ok() {
+                            self.keep(s, server);
+                        }
                         self.tests.insert(s, r);
                     }
                 }
@@ -294,58 +332,58 @@ impl App {
                 }
                 Msg::Deleted(key, r) => {
                     let Some(d) = &mut self.deleting else { continue };
-                    d.done += 1;
-                    let title = self.data.items.iter().find(|i| i.key == key).map(|i| i.title.clone()).unwrap_or_default();
-                    match r {
+                    let Some(row) = d.list.iter_mut().find(|l| l.0 == key) else { continue };
+                    match &r {
                         Ok(()) => {
-                            log::write(&format!("Deleted {title}"));
+                            log::write(&format!("Deleted {}", row.1));
                             self.data.items.retain(|i| i.key != key);
+                            self.selected.remove(&key);
                             self.dirty = true;
                         }
-                        Err(e) => {
-                            log::write(&format!("Couldn't delete {title}: {e}"));
-                            d.failed.push(format!("{title}: {e}"));
-                        }
+                        Err(e) => log::write(&format!("Couldn't delete {}: {e}", row.1)),
                     }
+                    row.4 = Some(r);
                 }
                 Msg::DeleteDone => {
-                    if let Some(d) = self.deleting.take() {
-                        self.error = if d.failed.is_empty() { String::new() } else { format!("Couldn't delete:\n{}", d.failed.join("\n")) };
+                    if let Some(d) = &mut self.deleting {
+                        d.over = true;
                     }
-                    self.asking = None;
-                    self.selected.clear();
                 }
             }
         }
     }
 
     fn start_delete(&mut self) {
-        let Some(picks) = &self.asking else { return };
         if self.deleting.is_some() || self.loading.is_some() {
             return;
         }
-        self.deleting = Some(Deleting { total: picks.len(), done: 0, failed: vec![] });
-        let jobs: Vec<(String, Link, String)> = picks
-            .iter()
-            .filter_map(|p| {
-                let it = self.data.items.iter().find(|i| i.key == p.key)?;
-                Some((p.key.clone(), p.link.clone(), self.data.libraries.get(it.lib)?.key.clone()))
-            })
-            .collect();
+        let Some(picks) = self.asking.take() else { return };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut jobs = Vec::new();
+        let mut list = Vec::new();
+        for p in picks {
+            let Some(lib) = self.data.items.iter().find(|i| i.key == p.key).and_then(|i| self.data.libraries.get(i.lib)) else { continue };
+            jobs.push((p.key.clone(), p.link.clone(), lib.key.clone()));
+            list.push((p.key, p.title, p.link.size, p.link.manager.name(), None));
+        }
+        self.deleting = Some(Deleting { list, over: false, stop: stop.clone() });
         let (servers, block) = (self.settings.servers.clone(), self.block);
         self.background(move |send| {
             let mut libs = HashSet::new();
             for (key, link, lib) in jobs {
+                if stop.load(Sync::Relaxed) {
+                    break;
+                }
                 let r = api::delete(&servers, &link, block);
                 if r.is_ok() {
                     libs.insert(lib);
                 }
                 send(Msg::Deleted(key, r));
             }
+            send(Msg::DeleteDone);
             for l in libs {
                 let _ = api::plex_rescan(&servers.plex, &l);
             }
-            send(Msg::DeleteDone);
         });
     }
 
@@ -364,6 +402,7 @@ impl App {
                         Tab::Watched => i.plays > 0,
                         Tab::All => true,
                     }
+                    && self.shown(i, None)
                     && (self.age == 0 || i.added <= cutoff)
                     && (raw.is_empty() || i.title.to_lowercase().contains(&raw) || (!q.is_empty() && norm(&i.title).contains(&q)))
             })
@@ -392,14 +431,48 @@ impl App {
                 flip(o).then(t)
             }
         });
+        self.counts = [0; 3];
+        for i in d.items.iter().filter(|i| self.lib.is_none_or(|l| i.lib == l)) {
+            self.counts[usize::from(i.plays > 0)] += 1;
+            self.counts[2] += 1;
+        }
+        // Only titles you can see stay ticked.
+        if !self.selected.is_empty() {
+            let keys: HashSet<&str> = rows.iter().map(|&n| d.items[n].key.as_str()).collect();
+            self.selected.retain(|k| keys.contains(k.as_str()));
+        }
         self.rows_size = rows.iter().map(|&n| d.items[n].size).sum();
         self.rows = rows;
     }
 
-    /// The list is about to show different titles, so forget what was ticked.
+    /// A title's value in a column that can be filtered.
+    fn value(&self, i: &Item, c: Col) -> Option<String> {
+        let blank = |s: &str| if s.is_empty() { "Unknown".to_string() } else { s.to_string() };
+        let year = |t: i64| if t > 0 { util::civil(t).0.to_string() } else { "Unknown".into() };
+        Some(match c {
+            Col::Library => self.data.libraries.get(i.lib).map(|l| l.title.clone()).unwrap_or_default(),
+            Col::Added => year(i.added),
+            Col::Video => blank(&i.video),
+            Col::Audio => blank(&i.audio),
+            Col::Channels => blank(&i.channels),
+            Col::Last if i.plays == 0 => "Never".into(),
+            Col::Last => year(i.last),
+            Col::Manager => manager(i).into(),
+            _ => return None,
+        })
+    }
+
+    /// Does it get past the column filters, leaving one of them out?
+    fn shown(&self, i: &Item, skip: Option<Col>) -> bool {
+        self.hide.iter().all(|(c, h)| Some(*c) == skip || h.is_empty() || !self.value(i, *c).is_some_and(|v| h.contains(&v)))
+    }
+
+    fn filtered(&self, c: Col) -> bool {
+        self.hide.get(&c).is_some_and(|h| !h.is_empty())
+    }
+
     fn changed(&mut self) {
         self.dirty = true;
-        self.selected.clear();
     }
 
     pub fn paint_logo(&self, ui: &Ui, r: Rect) {
@@ -448,6 +521,11 @@ impl App {
                     self.lib = l;
                     self.show_settings = false;
                     self.changed();
+                    // Connections were changed in Settings, so load again.
+                    let s = &self.settings.servers;
+                    if *s != self.used && s.plex.is_set() && s.tautulli.is_set() {
+                        self.refresh();
+                    }
                 }
                 if self.loaded {
                     ui.add_space(6.0);
@@ -473,7 +551,7 @@ impl App {
         }
         if nav(ui, &p, "Settings", None, self.show_settings) {
             self.show_settings = true;
-            self.selected.clear();
+            self.menu = None;
         }
     }
 
@@ -497,14 +575,14 @@ impl App {
                 if ui.add_enabled_ui(!busy, |ui| widgets::primary(ui, &p, "Refresh")).inner.clicked() {
                     self.refresh();
                 }
-                if !self.selected.is_empty() && !busy {
-                    let b = egui::Button::new(RichText::new(format!("Delete {}", titles(self.selected.len()))).font(bold(14.0)).color(p.red))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0_f32, p.red))
-                        .min_size(vec2(0.0, 40.0));
-                    if ui.add(b).clicked() {
+                // Grey until something that can be deleted is ticked.
+                let able = if busy { 0 } else { self.data.items.iter().filter(|i| i.link.is_some() && self.selected.contains(&i.key)).count() };
+                if able > 0 {
+                    if widgets::danger(ui, &format!("Delete {}", titles(able))).clicked() {
                         self.ask();
                     }
+                } else {
+                    widgets::off(ui, &p, "Delete titles");
                 }
                 if let Some(s) = &self.loading {
                     ui.label(RichText::new(s).color(p.dim));
@@ -513,7 +591,14 @@ impl App {
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
-                    ui.add(egui::Label::new(RichText::new(summary).color(p.dim)).truncate());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().interact_size.y = 18.0;
+                        ui.add(egui::Label::new(RichText::new(summary).color(p.dim)).truncate());
+                        if self.hide.values().any(|h| !h.is_empty()) && ui.link("Clear column filters").clicked() {
+                            self.hide.clear();
+                            self.changed();
+                        }
+                    });
                 });
             });
         });
@@ -521,7 +606,8 @@ impl App {
         // One row in a wide window, two in a narrow one.
         let wide = ui.available_width() > 880.0;
         ui.horizontal(|ui| {
-            if widgets::segments(ui, &p, &mut self.tab, &[(Tab::Never, "Never watched"), (Tab::Watched, "Watched"), (Tab::All, "Everything")]) {
+            let counts = self.loaded.then_some(self.counts);
+            if widgets::tabs(ui, &p, &mut self.tab, &[(Tab::Never, "Never watched"), (Tab::Watched, "Watched"), (Tab::All, "Everything")], counts) {
                 self.changed();
             }
             let w = ui.available_width() - if wide { 390.0 } else { 0.0 };
@@ -549,7 +635,7 @@ impl App {
             ui.label(RichText::new(t).color(p.dim));
         } else if self.rows.is_empty() {
             ui.add_space(40.0);
-            ui.label(RichText::new("Nothing matches. Try another library or clear the search.").color(p.dim));
+            ui.label(RichText::new("Nothing matches. Try another library, or clear the search and filters.").color(p.dim));
         } else if self.settings.view == View::Posters {
             self.grid(ui);
         } else {
@@ -582,7 +668,7 @@ impl App {
     fn table(&mut self, ui: &mut Ui) {
         let p = self.pal;
         let row_h = if self.settings.view == View::Compact { 30.0 } else { 44.0 };
-        egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::horizontal().drag_to_scroll(false).auto_shrink([false, false]).show(ui, |ui| {
             let width = ui.available_width().max(1120.0);
             ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -603,14 +689,20 @@ impl App {
             for ((col, label, _), (x, w)) in COLS.iter().zip(&spots) {
                 let r = Rect::from_min_size(head.min + vec2(*x, 0.0), vec2(*w, head.height()));
                 let resp = ui.interact(r, egui::Id::new(("col", *label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let can = !matches!(col, Col::Title | Col::Size | Col::Plays);
+                let resp = resp.on_hover_text(if can { "Click to sort, right-click to filter" } else { "Click to sort" });
+                if can && resp.secondary_clicked() {
+                    self.menu = Some((*col, r.left_bottom() + vec2(-12.0, 4.0), true));
+                }
                 let on = self.sort == *col;
-                let c = if on || resp.hovered() { p.text } else { p.dim };
-                let end = widgets::cell(ui, r, label, FontId::proportional(13.0), c);
+                let filtered = self.filtered(*col);
+                let c = if filtered { p.accent_text } else if on || resp.hovered() { p.text } else { p.dim };
+                let end = widgets::cell(ui, r, label, if filtered { bold(13.0) } else { FontId::proportional(13.0) }, c);
                 if on {
                     let m = pos2(r.left() + end + 8.0, r.center().y);
                     let k = if self.desc { 1.0 } else { -1.0 };
                     let tri = vec![m + vec2(-4.0, -2.0 * k), m + vec2(4.0, -2.0 * k), m + vec2(0.0, 3.0 * k)];
-                    ui.painter().add(egui::Shape::convex_polygon(tri, p.text, Stroke::NONE));
+                    ui.painter().add(egui::Shape::convex_polygon(tri, c, Stroke::NONE));
                 }
                 if resp.clicked() {
                     self.desc = if on { !self.desc } else { !matches!(col, Col::Title | Col::Library | Col::Video | Col::Audio | Col::Manager) };
@@ -621,7 +713,7 @@ impl App {
             ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0_f32, p.line));
 
             let n = self.rows.len();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, n, |ui, range| {
+            egui::ScrollArea::vertical().drag_to_scroll(false).auto_shrink([false, false]).show_rows(ui, row_h, n, |ui, range| {
                 for i in range {
                     let it = &self.data.items[self.rows[i]];
                     let (r, _) = ui.allocate_exact_size(vec2(width - 16.0, row_h), Sense::hover());
@@ -654,7 +746,12 @@ impl App {
                             Col::Last => {
                                 widgets::cell(ui, c, &last(it), f, if it.plays == 0 { p.accent_text } else { p.dim });
                             }
-                            Col::Manager => put(manager(it)),
+                            Col::Manager => {
+                                put(manager(it));
+                                if !it.why.is_empty() && it.link.is_none() {
+                                    ui.interact(c, egui::Id::new(("why", &it.key)), Sense::hover()).on_hover_text(&it.why);
+                                }
+                            }
                         }
                     }
                 }
@@ -671,7 +768,7 @@ impl App {
         let (ph, h) = (w * 1.5, w * 1.5 + 78.0);
         let rows = self.rows.len().div_ceil(cols);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, h, rows, |ui, range| {
+        egui::ScrollArea::vertical().drag_to_scroll(false).auto_shrink([false, false]).show_rows(ui, h, rows, |ui, range| {
             for row in range {
                 let (line, _) = ui.allocate_exact_size(vec2(avail, h), Sense::hover());
                 for c in 0..cols {
@@ -698,7 +795,7 @@ impl App {
                         ui.painter().rect_stroke(r, 10.0, Stroke::new(3.0_f32, p.accent));
                     }
                     let hit = ui.interact(r, egui::Id::new(("poster", &it.key)), Sense::click()).on_hover_text(&it.title);
-                    if hit.clicked() && it.link.is_some() && !self.selected.remove(&it.key) {
+                    if hit.clicked() && !self.selected.remove(&it.key) {
                         self.selected.insert(it.key.clone());
                     }
                     let box_r = Rect::from_min_size(pos2(r.right() - 32.0, r.top() + 10.0), vec2(22.0, 22.0));
@@ -728,6 +825,12 @@ impl App {
             })
             .collect();
         picks.sort_by_key(|p| std::cmp::Reverse(p.link.size));
+        let stuck: Vec<&str> = self.rows.iter().map(|&n| &self.data.items[n]).filter(|i| i.link.is_none() && self.selected.contains(&i.key)).map(|i| i.title.as_str()).collect();
+        self.staying = match stuck.len() {
+            0 => String::new(),
+            n if n > 3 => format!("Not deleted, as they aren't linked to Sonarr or Radarr: {} and {} more.", stuck[..3].join(", "), n - 3),
+            _ => format!("Not deleted, as not linked to Sonarr or Radarr: {}.", stuck.join(", ")),
+        };
         self.block = true;
         self.asking = (!picks.is_empty()).then_some(picks);
     }
@@ -737,24 +840,10 @@ impl App {
         let Some(picks) = &self.asking else { return };
         let (n, total) = (titles(picks.len()), picks.iter().map(|k| k.link.size).sum());
         let watched = picks.iter().filter(|k| k.watched).count();
-        // Darken the window and stop clicks reaching it.
-        let screen = ctx.screen_rect();
-        egui::Area::new("dim".into()).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-            ui.allocate_rect(screen, Sense::click_and_drag());
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(170));
-        });
+        let screen = dim(ctx);
         let (mut go, mut cancel) = (false, false);
         let list = (picks.len() as f32 * 64.0).min(320.0).min(screen.height() - 330.0).max(90.0);
-        egui::Window::new("warning")
-            .title_bar(false)
-            .resizable(false)
-            .movable(false)
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([540.0, 0.0])
-            .frame(egui::Frame::window(&ctx.style()).fill(p.panel).inner_margin(egui::Margin::same(26.0)))
-            .show(ctx, |ui| {
-                ui.set_width(540.0);
+        dialog(ctx, &p, "warning", |ui| {
                 ui.label(RichText::new(format!("Delete {n} and free {}?", util::size(total))).font(bold(21.0)));
                 ui.label(RichText::new("This removes the titles below from Sonarr or Radarr and deletes their files from the server. It can't be undone here.").color(p.soft));
                 ui.separator();
@@ -775,16 +864,12 @@ impl App {
                         ui.separator();
                     }
                 });
+                if !self.staying.is_empty() {
+                    ui.label(RichText::new(&self.staying).color(p.soft));
+                }
                 if watched > 0 {
                     let have = if watched == 1 { "has" } else { "have" };
                     ui.label(RichText::new(format!("{watched} of these {have} been watched.")).color(p.accent_text));
-                }
-                if let Some(d) = &self.deleting {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("Deleting {} of {}", (d.done + 1).min(d.total), d.total));
-                    });
-                    return;
                 }
                 widgets::switch(ui, &p, &mut self.block, "Stop import lists adding them back");
                 ui.add_space(4.0);
@@ -792,15 +877,201 @@ impl App {
                     go = widgets::danger(ui, &format!("Delete {n}")).clicked();
                     cancel = widgets::plain(ui, &p, "Cancel").clicked();
                 });
-            });
-        if self.deleting.is_none() {
-            if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.asking = None;
-            } else if go {
-                self.start_delete();
-            }
+        });
+        if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.asking = None;
+        } else if go {
+            self.start_delete();
         }
     }
+
+    /// Progress while titles are deleted, then how it went.
+    fn progress(&mut self, ctx: &egui::Context) {
+        let p = self.pal;
+        let Some(d) = &self.deleting else { return };
+        let screen = dim(ctx);
+        let total = d.list.len();
+        let done = d.list.iter().filter(|l| l.4.is_some()).count();
+        let (good, freed) = d.list.iter().filter(|l| matches!(l.4, Some(Ok(())))).fold((0, 0), |a, l| (a.0 + 1, a.1 + l.2));
+        let stopping = d.stop.load(Sync::Relaxed);
+        let mut close = false;
+        dialog(ctx, &p, "progress", |ui| {
+            let (head, text) = if d.over {
+                let kept = total - good;
+                let more = if kept > 0 { format!(" {} not deleted.", titles(kept)) } else { String::new() };
+                (format!("{} deleted", titles(good)), format!("{} freed.{more}", util::size(freed)))
+            } else {
+                (format!("Deleting {} of {total}", (done + 1).min(total)), format!("{} of {} freed so far", util::size(freed), util::size(d.list.iter().map(|l| l.2).sum())))
+            };
+            ui.label(RichText::new(head).font(bold(21.0)));
+            ui.label(RichText::new(text).color(p.soft));
+            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+            ui.painter().rect(bar, 7.0, p.seg, Stroke::new(1.0_f32, p.line));
+            let part = done as f32 / total.max(1) as f32;
+            if part > 0.0 {
+                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * part).max(14.0), 14.0)), 7.0, p.accent);
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            let h = (total as f32 * 46.0).min(320.0).min(screen.height() - 300.0).max(90.0);
+            egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).auto_shrink([false, true]).show(ui, |ui| {
+                for (n, (_, title, size, by, result)) in d.list.iter().enumerate() {
+                    let (state, c) = match result {
+                        Some(Ok(())) => ("Deleted".to_string(), p.accent_text),
+                        Some(Err(_)) => ("Failed".into(), p.red),
+                        None if d.over => ("Kept".into(), p.dim),
+                        None if n == done => (format!("Deleting from {by}"), p.text),
+                        None => ("Waiting".into(), p.dim),
+                    };
+                    let row = ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(state).color(c));
+                            ui.label(RichText::new(util::size(*size)).color(p.dim));
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(title).font(bold(14.0))).truncate());
+                            });
+                        });
+                    });
+                    if n == done && !d.over {
+                        row.response.scroll_to_me(None);
+                    }
+                    if let Some(Err(e)) = result {
+                        ui.add(egui::Label::new(RichText::new(e).size(13.0).color(p.red)).wrap());
+                    }
+                    ui.separator();
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if d.over {
+                    close = widgets::primary(ui, &p, "Done").clicked();
+                } else if stopping {
+                    widgets::off(ui, &p, "Stopping after this one");
+                } else if widgets::plain(ui, &p, "Stop after this one").clicked() {
+                    d.stop.store(true, Sync::Relaxed);
+                }
+            });
+        });
+        if close {
+            self.deleting = None;
+        }
+    }
+
+    /// How many titles are ticked, fixed to the bottom of the window.
+    fn ticked_bar(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        let picked: Vec<&Item> = self.data.items.iter().filter(|i| self.selected.contains(&i.key)).collect();
+        let stuck: Vec<&&Item> = picked.iter().filter(|i| i.link.is_none()).collect();
+        let size = picked.iter().map(|i| i.size).sum();
+        let mut clear = false;
+        egui::Frame::none().fill(p.panel).stroke(Stroke::new(1.0_f32, p.line)).rounding(10.0).inner_margin(egui::Margin { left: 12.0, right: 8.0, top: 6.0, bottom: 6.0 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let g = ui.painter().layout_no_wrap(picked.len().to_string(), bold(15.0), theme::INK);
+                let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 18.0, 28.0), Sense::hover());
+                ui.painter().rect_filled(r, 6.0, p.accent);
+                ui.painter().galley(r.center() - g.size() / 2.0, g, theme::INK);
+                ui.label(format!("ticked, {}", util::size(size)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    clear = widgets::plain(ui, &p, "Clear ticks").clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if let Some(first) = stuck.first() {
+                            let same = stuck.iter().all(|i| i.why == first.why);
+                            let why = if same && !first.why.is_empty() { first.why.as_str() } else { "not linked to Sonarr or Radarr" };
+                            ui.add(egui::Label::new(RichText::new(format!("{} can't be deleted from here: {why}", stuck.len())).color(p.dim)).truncate());
+                        }
+                    });
+                });
+            });
+        });
+        if clear {
+            self.selected.clear();
+        }
+    }
+
+    /// The list that opens when you right-click a heading.
+    fn filter_menu(&mut self, ctx: &egui::Context) {
+        let p = self.pal;
+        let Some((col, at, fresh)) = self.menu else { return };
+        // Every value in this library and tab, counted with the other filters on.
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for i in &self.data.items {
+            let here = self.lib.is_none_or(|l| i.lib == l) && (self.tab == Tab::All || (self.tab == Tab::Never) == (i.plays == 0));
+            if let (true, Some(v)) = (here, self.value(i, col)) {
+                *counts.entry(v).or_default() += usize::from(self.shown(i, Some(col)));
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        if matches!(col, Col::Added | Col::Last) {
+            list.sort_by(|a, b| b.0.cmp(&a.0));
+        } else {
+            list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        let hidden = self.hide.entry(col).or_default();
+        let before = hidden.clone();
+        let area = egui::Area::new("filter".into()).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
+            egui::Frame::popup(&ctx.style()).fill(p.panel).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+                ui.set_width(236.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().interact_size.y = 32.0;
+                let mut all = hidden.is_empty();
+                if ui.checkbox(&mut all, RichText::new("Show all").font(bold(14.0))).changed() {
+                    *hidden = if all { HashSet::new() } else { list.iter().map(|l| l.0.clone()).collect() };
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(330.0).min_scrolled_height(330.0).show(ui, |ui| {
+                    for (v, n) in &list {
+                        ui.horizontal(|ui| {
+                            let mut on = !hidden.contains(v);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(n.to_string()).color(p.dim));
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    if ui.checkbox(&mut on, v.as_str()).changed() {
+                                        if on {
+                                            hidden.remove(v);
+                                        } else {
+                                            hidden.insert(v.clone());
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+            });
+        });
+        if *hidden != before {
+            self.changed();
+        }
+        let shut = !fresh && (area.response.clicked_elsewhere() || ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        self.menu = (!shut).then_some((col, at, false));
+    }
+}
+
+/// Darken the window and stop clicks reaching it.
+fn dim(ctx: &egui::Context) -> Rect {
+    let screen = ctx.screen_rect();
+    egui::Area::new("dim".into()).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+        ui.allocate_rect(screen, Sense::click_and_drag());
+        ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(170));
+    });
+    screen
+}
+
+/// A box in the middle of the window.
+fn dialog(ctx: &egui::Context, p: &Pal, id: &str, add: impl FnOnce(&mut Ui)) {
+    egui::Window::new(id)
+        .title_bar(false)
+        .resizable(false)
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .fixed_size([540.0, 0.0])
+        .frame(egui::Frame::window(&ctx.style()).fill(p.panel).inner_margin(egui::Margin::same(26.0)))
+        .show(ctx, |ui| {
+            ui.set_width(540.0);
+            add(ui);
+        });
 }
 
 /// A line in the left-hand menu.
@@ -820,12 +1091,11 @@ fn nav(ui: &mut Ui, p: &Pal, label: &str, count: Option<String>, on: bool) -> bo
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-/// The tick box for a title. Only titles Sonarr or Radarr look after can be ticked.
+/// The tick box for a title.
 fn tick(ui: &mut Ui, p: &Pal, it: &Item, selected: &mut HashSet<String>, r: Rect) {
     let on = selected.contains(&it.key);
-    let can = it.link.is_some();
-    let resp = ui.interact(r.expand(6.0), egui::Id::new(("tick", &it.key)), if can { Sense::click() } else { Sense::hover() });
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, can, on, &it.title));
+    let resp = ui.interact(r.expand(9.0), egui::Id::new(("tick", &it.key)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, &it.title));
     let b = r.shrink(1.0);
     let pt = ui.painter();
     if on {
@@ -833,12 +1103,9 @@ fn tick(ui: &mut Ui, p: &Pal, it: &Item, selected: &mut HashSet<String>, r: Rect
         let m = b.center();
         pt.add(egui::Shape::line(vec![m + vec2(-4.5, 0.0), m + vec2(-1.5, 3.5), m + vec2(5.0, -3.5)], Stroke::new(2.0_f32, theme::INK)));
     } else {
-        let c = if !can { p.line.gamma_multiply(0.5) } else if resp.hovered() { p.text } else { p.dim };
-        pt.rect_stroke(b, 4.0, Stroke::new(1.5_f32, c));
+        pt.rect_stroke(b, 4.0, Stroke::new(1.5_f32, if resp.hovered() { p.text } else { p.dim }));
     }
-    if !can {
-        resp.on_hover_text("Not linked to Sonarr or Radarr, so it can't be deleted from here.");
-    } else if resp.clicked() && !selected.remove(&it.key) {
+    if resp.clicked() && !selected.remove(&it.key) {
         selected.insert(it.key.clone());
     }
 }
@@ -919,6 +1186,12 @@ impl App {
                 let r = ui.max_rect();
                 widgets::window_buttons(ui, &p, r);
             });
+        if !self.show_settings && !self.selected.is_empty() {
+            egui::TopBottomPanel::bottom("ticked")
+                .show_separator_line(false)
+                .frame(egui::Frame::none().fill(p.bg).inner_margin(egui::Margin { left: 30.0, right: 24.0, top: 4.0, bottom: 12.0 }))
+                .show(ctx, |ui| self.ticked_bar(ui));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(p.bg).inner_margin(egui::Margin { left: 30.0, right: 24.0, top: 12.0, bottom: 14.0 }))
             .show(ctx, |ui| {
@@ -947,7 +1220,9 @@ impl App {
                     self.library_page(ui);
                 }
             });
+        self.filter_menu(ctx);
         self.warning(ctx);
+        self.progress(ctx);
         widgets::window_edges(ctx, &p);
     }
 }
