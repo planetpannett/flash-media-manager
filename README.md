@@ -4,6 +4,10 @@
 
 **Saving Space.** A Windows app that shows what's never been watched on your Plex server, and clears it out through Sonarr and Radarr. Written in Rust, built by Claude.
 
+![Flash Media Manager's main list, half in dark mode and half in light mode](docs/main.png)
+
+<sub>Design picture with made-up titles.</sub>
+
 ## What it does
 
 - **Lists every film and TV library on your Plex server**, using the names you gave them. Music and photo libraries are left out.
