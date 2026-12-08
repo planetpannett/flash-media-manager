@@ -39,7 +39,7 @@ enum Col {
 const COLS: [(Col, &str, f32); 10] = [
     (Col::Title, "Title", 2.4),
     (Col::Library, "Library", 1.25),
-    (Col::Added, "Added", 1.0),
+    (Col::Added, "Added", 1.1),
     (Col::Size, "Size", 0.85),
     (Col::Video, "Video", 0.75),
     (Col::Audio, "Audio", 0.75),
@@ -518,37 +518,27 @@ impl App {
             });
         });
         ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
+        // One row in a wide window, two in a narrow one.
+        let wide = ui.available_width() > 880.0;
+        ui.horizontal(|ui| {
             if widgets::segments(ui, &p, &mut self.tab, &[(Tab::Never, "Never watched"), (Tab::Watched, "Watched"), (Tab::All, "Everything")]) {
                 self.changed();
             }
-            let w = (ui.available_width() - 400.0).clamp(160.0, 900.0);
+            let w = ui.available_width() - if wide { 390.0 } else { 0.0 };
             let e = egui::TextEdit::singleline(&mut self.search)
                 .hint_text("Search titles")
                 .margin(egui::Margin::symmetric(12.0, 9.0))
                 .vertical_align(egui::Align::Center);
-            if ui.add_sized([w, 40.0], e).changed() {
+            if ui.add_sized([w.max(100.0), 40.0], e).changed() {
                 self.changed();
             }
-            let ages = [(0, "Added any time"), (6, "Added over 6 months ago"), (12, "Added over a year ago")];
-            let before = self.age;
-            egui::ComboBox::from_id_salt("age")
-                .width(190.0)
-                .selected_text(ages.iter().find(|a| a.0 == self.age).map_or("", |a| a.1))
-                .show_ui(ui, |ui| ages.iter().for_each(|a| drop(ui.selectable_value(&mut self.age, a.0, a.1))));
-            if before != self.age {
-                self.changed();
-            }
-            let views = [(View::List, "List view"), (View::Compact, "Compact view"), (View::Posters, "Poster view")];
-            let before = self.settings.view;
-            egui::ComboBox::from_id_salt("view")
-                .width(130.0)
-                .selected_text(views[self.settings.view as usize].1)
-                .show_ui(ui, |ui| views.iter().for_each(|v| drop(ui.selectable_value(&mut self.settings.view, v.0, v.1))));
-            if before != self.settings.view {
-                self.save_settings();
+            if wide {
+                self.pickers(ui);
             }
         });
+        if !wide {
+            ui.horizontal(|ui| self.pickers(ui));
+        }
         if self.dirty {
             self.rebuild();
         }
@@ -567,11 +557,33 @@ impl App {
         }
     }
 
+    /// When it was added, and how to show the titles.
+    fn pickers(&mut self, ui: &mut Ui) {
+        let ages = [(0, "Added any time"), (6, "Added over 6 months ago"), (12, "Added over a year ago")];
+        let before = self.age;
+        egui::ComboBox::from_id_salt("age")
+            .width(210.0)
+            .selected_text(ages.iter().find(|a| a.0 == self.age).map_or("", |a| a.1))
+            .show_ui(ui, |ui| ages.iter().for_each(|a| drop(ui.selectable_value(&mut self.age, a.0, a.1))));
+        if before != self.age {
+            self.changed();
+        }
+        let views = [(View::List, "List view"), (View::Compact, "Compact view"), (View::Posters, "Poster view")];
+        let before = self.settings.view;
+        egui::ComboBox::from_id_salt("view")
+            .width(150.0)
+            .selected_text(views[self.settings.view as usize].1)
+            .show_ui(ui, |ui| views.iter().for_each(|v| drop(ui.selectable_value(&mut self.settings.view, v.0, v.1))));
+        if before != self.settings.view {
+            self.save_settings();
+        }
+    }
+
     fn table(&mut self, ui: &mut Ui) {
         let p = self.pal;
         let row_h = if self.settings.view == View::Compact { 30.0 } else { 44.0 };
         egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
-            let width = ui.available_width().max(1080.0);
+            let width = ui.available_width().max(1120.0);
             ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let total: f32 = COLS.iter().map(|c| c.2).sum();
@@ -732,6 +744,7 @@ impl App {
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(170));
         });
         let (mut go, mut cancel) = (false, false);
+        let list = (picks.len() as f32 * 64.0).min(320.0).min(screen.height() - 330.0).max(90.0);
         egui::Window::new("warning")
             .title_bar(false)
             .resizable(false)
@@ -745,7 +758,7 @@ impl App {
                 ui.label(RichText::new(format!("Delete {n} and free {}?", util::size(total))).font(bold(21.0)));
                 ui.label(RichText::new("This removes the titles below from Sonarr or Radarr and deletes their files from the server. It can't be undone here.").color(p.soft));
                 ui.separator();
-                egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(list).min_scrolled_height(list).auto_shrink([false, true]).show(ui, |ui| {
                     for k in picks {
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
