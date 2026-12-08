@@ -8,7 +8,7 @@ use crate::{platform, widgets};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
 use crate::settings_view::anime_library;
 use fmm_core::api::{self, Linker, Server, Servers, Service};
-use fmm_core::model::{channel_rank, norm, own_folder, Data, Item, Kind, Link, Manager};
+use fmm_core::model::{channel_rank, norm, own_folders, Data, Item, Kind, Link, Manager};
 use fmm_core::{log, util};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -60,6 +60,7 @@ enum Msg {
     Installing(Result<(), String>),
     Deleted(String, Result<(), String>),
     Linked(String, Result<Link, String>),
+    NotLinked(String),
     DeleteDone,
 }
 
@@ -97,7 +98,13 @@ pub struct App {
     ctx: egui::Context,
     pub data: Data,
     /// Titles being added to Sonarr or Radarr.
-    linking: HashSet<String>,
+    pub linking: HashSet<String>,
+    /// How many were linked, and how many couldn't be.
+    pub linked: (usize, usize),
+    pub link_stop: Arc<AtomicBool>,
+    /// The library to link everything in. None is all of them.
+    pub link_lib: Option<usize>,
+    link_all: bool,
     loaded: bool,
     loading: Option<String>,
     show_settings: bool,
@@ -154,6 +161,10 @@ impl App {
             ctx,
             data: Data::default(),
             linking: HashSet::new(),
+            linked: (0, 0),
+            link_stop: Default::default(),
+            link_lib: None,
+            link_all: false,
             loaded: false,
             loading: None,
             show_settings: !ready,
@@ -291,6 +302,7 @@ impl App {
                             let name = self.lib.and_then(|l| self.data.libraries.get(l)).map(|l| l.key.clone());
                             self.lib = name.and_then(|k| d.libraries.iter().position(|l| l.key == k));
                             self.data = d;
+                            self.link_lib = None;
                             self.loaded = true;
                         }
                         Err(e) => {
@@ -349,17 +361,20 @@ impl App {
                     }
                     row.4 = Some(r);
                 }
+                Msg::NotLinked(key) => drop(self.linking.remove(&key)),
                 Msg::Linked(key, r) => {
                     self.linking.remove(&key);
                     let Some(i) = self.data.items.iter_mut().find(|i| i.key == key) else { continue };
                     match r {
                         Ok(l) => {
+                            self.linked.0 += 1;
                             i.link = Some(l);
                             i.why.clear();
                             i.can_link = false;
                             self.dirty = true;
                         }
                         Err(e) => {
+                            self.linked.1 += 1;
                             log::write(&format!("Couldn't link {}: {e}", i.title));
                             if !self.error.is_empty() {
                                 self.error.push('\n');
@@ -377,6 +392,55 @@ impl App {
         }
     }
 
+    /// Titles in a library (or all of them) that could be linked.
+    pub fn linkable(&self, lib: Option<usize>) -> Vec<&Item> {
+        self.data.items.iter().filter(|i| i.can_link && i.link.is_none() && lib.is_none_or(|l| i.lib == l)).collect()
+    }
+
+    pub fn ask_link_all(&mut self) {
+        self.link_all = self.loading.is_none() && self.deleting.is_none() && self.linking.is_empty();
+    }
+
+    /// Check before linking a whole library.
+    fn link_warning(&mut self, ctx: &egui::Context) {
+        if !self.link_all {
+            return;
+        }
+        let p = self.pal;
+        dim(ctx);
+        let all = self.linkable(self.link_lib);
+        let place = self.link_lib.and_then(|l| self.data.libraries.get(l)).map_or("all libraries".to_string(), |l| l.title.clone());
+        let keys: Vec<String> = all.iter().map(|i| i.key.clone()).collect();
+        let s = &self.settings;
+        let (mut go, mut cancel) = (false, false);
+        dialog(ctx, &p, "link_all", |ui| {
+            ui.label(RichText::new(format!("Link {} in {place}?", titles(keys.len()))).font(bold(21.0)));
+            for (kind, name, list, quality, monitor) in [
+                (Kind::Movie, "Radarr", &self.data.radarr_profiles, s.radarr_quality, s.radarr_monitor),
+                (Kind::Show, "Sonarr", &self.data.sonarr_profiles, s.sonarr_quality, s.sonarr_monitor),
+            ] {
+                let n = all.iter().filter(|i| i.kind == kind).count();
+                if n > 0 {
+                    let quality = api::pick_profile(list, quality).map_or("", |q| &q.1);
+                    let monitor = if monitor { "monitored" } else { "not monitored" };
+                    ui.label(RichText::new(format!("{} to {name}: {quality}, {monitor}", titles(n))).color(p.soft));
+                }
+            }
+            ui.label(RichText::new("Your files stay where they are. This can take a while for a big library.").color(p.soft));
+            ui.add_space(4.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                go = widgets::primary(ui, &p, &format!("Link {}", titles(keys.len()))).clicked();
+                cancel = widgets::plain(ui, &p, "Cancel").clicked();
+            });
+        });
+        if go {
+            self.start_link(keys);
+        }
+        if go || cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.link_all = false;
+        }
+    }
+
     /// Add titles to Sonarr or Radarr, using the choices in Settings.
     fn start_link(&mut self, keys: Vec<String>) {
         if self.loading.is_some() || self.deleting.is_some() {
@@ -384,22 +448,31 @@ impl App {
         }
         if self.linking.is_empty() {
             self.error.clear();
+            self.linked = (0, 0);
+            self.link_stop = Default::default();
         }
+        let keys: HashSet<String> = keys.into_iter().collect();
         let anime = anime_library(&self.settings.anime, &self.data.libraries);
+        let items = &self.data.items;
+        let wanted: Vec<usize> = (0..items.len()).filter(|&n| items[n].can_link && items[n].link.is_none() && keys.contains(&items[n].key)).collect();
         let mut jobs = Vec::new();
-        for (n, i) in self.data.items.iter().enumerate() {
-            if i.can_link && i.link.is_none() && keys.contains(&i.key) && self.linking.insert(i.key.clone()) {
-                let is_anime = self.data.libraries.get(i.lib).is_some_and(|l| l.key == anime);
-                jobs.push((i.clone(), own_folder(&self.data.items, n), is_anime));
+        for (&n, folder) in wanted.iter().zip(own_folders(items, &wanted)) {
+            let i = &items[n];
+            if self.linking.insert(i.key.clone()) {
+                jobs.push((i.clone(), folder, self.data.libraries.get(i.lib).is_some_and(|l| l.key == anime)));
             }
         }
-        let s = self.settings.clone();
+        let (s, stop) = (self.settings.clone(), self.link_stop.clone());
         self.background(move |send| {
             for (kind, m, quality, monitor) in
                 [(Kind::Movie, Manager::Radarr, s.radarr_quality, s.radarr_monitor), (Kind::Show, Manager::Sonarr, s.sonarr_quality, s.sonarr_monitor)]
             {
                 let mut linker = None;
                 for (i, folder, anime) in jobs.iter().filter(|j| j.0.kind == kind) {
+                    if stop.load(Sync::Relaxed) {
+                        send(Msg::NotLinked(i.key.clone()));
+                        continue;
+                    }
                     let r = folder.clone().and_then(|f| {
                         let l = linker.get_or_insert_with(|| Linker::new(&s.servers, m, quality, monitor));
                         l.as_mut().map_err(|e| e.clone())?.add(i, &f, *anime)
@@ -1213,7 +1286,7 @@ fn last(i: &Item) -> String {
     }
 }
 
-fn titles(n: usize) -> String {
+pub fn titles(n: usize) -> String {
     if n == 1 {
         "1 title".into()
     } else {
@@ -1306,6 +1379,7 @@ impl App {
         self.filter_menu(ctx);
         self.warning(ctx);
         self.progress(ctx);
+        self.link_warning(ctx);
         widgets::window_edges(ctx, &p);
     }
 }

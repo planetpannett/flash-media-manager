@@ -23,7 +23,7 @@ Right-click a heading to choose what to show. The heading changes colour while s
 
 ### Link titles to Sonarr and Radarr
 
-Press **Link** on one title, or tick several and link them together.
+Press **Link** on one title, or tick several and link them together. To do a whole library, or all of them, use **Settings › Linking**.
 
 ![Link buttons next to titles that aren't in Radarr](docs/link.png)
 

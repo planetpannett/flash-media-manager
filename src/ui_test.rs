@@ -250,7 +250,21 @@ fn click_through() {
     s.menu("Settings");
     assert!(s.has("HD-1080p") && s.has("Monitor films when linked"));
     s.click("Monitor films when linked (Radarr may then download upgrades)");
-    assert!(s.app.settings.radarr_monitor);
+    assert!(s.app.settings.radarr_monitor && s.has("All libraries (1)"));
+    s.click("All libraries (1)");
+    s.click("Documentaries (1)");
+    s.click("Link 1 title");
+    assert!(s.has("Link 1 title in Documentaries?") && s.has("1 title to Radarr: HD-1080p, monitored"));
+    s.click("Cancel");
+    assert!(s.app.linking.is_empty() && s.app.linked == (0, 1));
+    s.click("Link 1 title");
+    s.click("Link 1 title");
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(20));
+        s.step(vec![]);
+    }
+    assert!(s.has("0 titles linked, 1 couldn't be"));
+    s.click("Dismiss");
     s.click("Light");
     assert!(!s.app.pal.dark);
     s.click("Purple");

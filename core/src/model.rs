@@ -210,27 +210,47 @@ fn is_season(d: &str) -> bool {
     matches!(d, "specials" | "special" | "extras") || ["season", "series", "staffel", "saison", "s"].iter().any(|p| number(p))
 }
 
-/// The folder that belongs to one title and nothing else. Sonarr and Radarr
-/// delete a title's whole folder, so a shared one must never be linked.
-pub fn own_folder(items: &[Item], n: usize) -> Result<Vec<String>, String> {
-    let it = &items[n];
-    let mut found: Option<Vec<String>> = None;
-    for f in &it.files {
-        let mut dir = parts(f);
-        dir.pop();
-        if it.kind == Kind::Show && dir.last().is_some_and(|d| is_season(d)) {
+/// The folder that belongs to one title and nothing else, for each title asked
+/// for. Sonarr and Radarr delete a title's whole folder, so a shared one must
+/// never be linked.
+pub fn own_folders(items: &[Item], wanted: &[usize]) -> Vec<Result<Vec<String>, String>> {
+    // Who has files in or under each folder: one title, or None for several.
+    let mut users: HashMap<String, Option<usize>> = HashMap::new();
+    for (n, i) in items.iter().enumerate() {
+        for f in &i.files {
+            let mut dir = parts(f);
             dir.pop();
-        }
-        match &found {
-            Some(d) if *d != dir => return Err("Its files are in more than one folder".into()),
-            _ => found = Some(dir),
+            while !dir.is_empty() {
+                users.entry(dir.join("/")).and_modify(|u| *u = u.filter(|k| *k == n)).or_insert(Some(n));
+                dir.pop();
+            }
         }
     }
-    let dir = found.filter(|d| d.len() > 1).ok_or("It doesn't have a folder of its own")?;
-    if items.iter().enumerate().any(|(k, i)| k != n && i.files.iter().any(|f| parts(f).starts_with(&dir))) {
-        return Err("It shares its folder with other titles, so it needs a folder of its own first".into());
-    }
-    Ok(dir)
+    let one = |n: usize| {
+        let it = &items[n];
+        let mut found: Option<Vec<String>> = None;
+        for f in &it.files {
+            let mut dir = parts(f);
+            dir.pop();
+            if it.kind == Kind::Show && dir.last().is_some_and(|d| is_season(d)) {
+                dir.pop();
+            }
+            match &found {
+                Some(d) if *d != dir => return Err("Its files are in more than one folder".to_string()),
+                _ => found = Some(dir),
+            }
+        }
+        let dir = found.filter(|d| d.len() > 1).ok_or("It doesn't have a folder of its own")?;
+        if users.get(&dir.join("/")) != Some(&Some(n)) {
+            return Err("It shares its folder with other titles, so it needs a folder of its own first".into());
+        }
+        Ok(dir)
+    };
+    wanted.iter().map(|&n| one(n)).collect()
+}
+
+pub fn own_folder(items: &[Item], n: usize) -> Result<Vec<String>, String> {
+    own_folders(items, &[n]).remove(0)
 }
 
 /// One play from Tautulli's history.

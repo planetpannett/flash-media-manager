@@ -1,6 +1,6 @@
 //! The Settings page.
 
-use crate::app::App;
+use crate::app::{titles, App};
 use crate::settings::{Mode, View};
 use crate::theme::{bold, hex, ACCENTS};
 use crate::{platform, update, widgets};
@@ -8,6 +8,7 @@ use eframe::egui::{self, vec2, Color32, RichText, Sense, Stroke, Ui};
 use fmm_core::api::{pick_profile, Server, Service};
 use fmm_core::model::{Kind, Library};
 use fmm_core::log;
+use std::sync::atomic::Ordering;
 
 /// The chosen anime library's key, or one with "anime" in its name, or "none".
 pub fn anime_library(chosen: &str, libs: &[Library]) -> String {
@@ -183,6 +184,44 @@ impl App {
         if pick != now {
             self.settings.anime = pick;
         }
+
+        ui.add_space(2.0);
+        ui.label(RichText::new("Link a whole library").font(bold(14.0)));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Library").color(p.dim));
+            let name = |l: Option<usize>| {
+                let t = l.and_then(|l| self.data.libraries.get(l)).map_or("All libraries", |l| &l.title);
+                format!("{t} ({})", self.linkable(l).len())
+            };
+            let mut lib = self.link_lib;
+            egui::ComboBox::from_id_salt("link_lib").width(220.0).selected_text(name(lib)).show_ui(ui, |ui| {
+                for l in std::iter::once(None).chain((0..self.data.libraries.len()).map(Some)) {
+                    ui.selectable_value(&mut lib, l, name(l));
+                }
+            });
+            self.link_lib = lib;
+        });
+        let n = self.linkable(self.link_lib).len();
+        ui.horizontal(|ui| {
+            if !self.linking.is_empty() {
+                ui.spinner();
+                ui.label(format!("Linking, {} to go", self.linking.len()));
+                if self.link_stop.load(Ordering::Relaxed) {
+                    ui.label(RichText::new("Stopping").color(p.dim));
+                } else if widgets::plain(ui, &p, "Stop").clicked() {
+                    self.link_stop.store(true, Ordering::Relaxed);
+                }
+            } else if n == 0 {
+                widgets::off(ui, &p, "Nothing to link");
+            } else if widgets::outline(ui, &p, &format!("Link {}", titles(n))).clicked() {
+                self.ask_link_all();
+            }
+            if self.linked != (0, 0) {
+                let (good, bad) = self.linked;
+                let more = if bad > 0 { format!(", {bad} couldn't be") } else { String::new() };
+                ui.label(RichText::new(format!("{} linked{more}", titles(good))).color(p.dim));
+            }
+        });
     }
 
     fn connections(&mut self, ui: &mut Ui) {
