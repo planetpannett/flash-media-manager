@@ -34,6 +34,43 @@ impl Json {
         }
     }
 
+    pub fn set(&mut self, key: &str, v: Json) {
+        if let Json::Obj(m) = self {
+            m.insert(key.into(), v);
+        }
+    }
+
+    pub fn obj(list: &[(&str, Json)]) -> Json {
+        Json::Obj(list.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+    }
+
+    pub fn str(s: &str) -> Json {
+        Json::Str(s.into())
+    }
+
+    /// Written out as plain ASCII.
+    pub fn write(&self) -> String {
+        match self {
+            Json::Null => "null".into(),
+            Json::Bool(b) => b.to_string(),
+            Json::Num(n) => n.to_string(),
+            Json::Str(s) => {
+                let mut o = String::from("\"");
+                for u in s.encode_utf16() {
+                    match u {
+                        0x22 => o.push_str("\\\""),
+                        0x5c => o.push_str("\\\\"),
+                        0x20..=0x7e => o.push(u as u8 as char),
+                        _ => o.push_str(&format!("\\u{u:04x}")),
+                    }
+                }
+                o + "\""
+            }
+            Json::Arr(a) => format!("[{}]", a.iter().map(Json::write).collect::<Vec<_>>().join(",")),
+            Json::Obj(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}:{}", Json::str(k).write(), v.write())).collect::<Vec<_>>().join(",")),
+        }
+    }
+
     pub fn arr(&self) -> &[Json] {
         match self {
             Json::Arr(a) => a,
@@ -248,6 +285,14 @@ mod tests {
         assert_eq!(j.get("c").get("n").int(), 42);
         assert_eq!(j.get("missing").get("x"), &Json::Null);
         assert_eq!(Json::parse("[]").unwrap().arr().len(), 0);
+    }
+
+    #[test]
+    fn writes_json() {
+        let j = Json::parse(r#"{"a":[1,-2.5,true,null],"p":"D:\\Films\\\"x\" é🚀\n","n":1796700000}"#).unwrap();
+        let t = j.write();
+        assert!(t.is_ascii() && !t.contains('\n') && t.contains("1796700000"));
+        assert_eq!(Json::parse(&t).unwrap(), j);
     }
 
     #[test]

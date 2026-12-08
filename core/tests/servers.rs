@@ -1,6 +1,8 @@
 //! Runs the real code against pretend Plex, Tautulli, Sonarr and Radarr servers.
 
 use fmm_core::api::*;
+use fmm_core::json::Json;
+use fmm_core::model::{own_folder, Ids, Item, Kind, Manager};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -19,6 +21,16 @@ fn serve(f: impl Fn(&str, &str, &str) -> (u16, String) + Send + 'static) -> (Str
             let mut buf = Vec::new();
             let mut b = [0u8; 2048];
             while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                    _ => break,
+                }
+            }
+            // Then the body, if there is one.
+            let head = String::from_utf8_lossy(&buf).to_lowercase();
+            let want: usize = head.split("content-length: ").nth(1).and_then(|s| s.split('\r').next()).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let start = buf.windows(4).position(|w| w == b"\r\n\r\n").map_or(0, |p| p + 4);
+            while buf.len() < start + want {
                 match s.read(&mut b) {
                     Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
                     _ => break,
@@ -253,4 +265,90 @@ fn log_has_no_secrets() {
     fmm_core::log::set(false);
     assert!(t.contains("GET http://127.0.0.1") && !t.contains("SECRETKEY") && !t.contains("apikey="), "{t}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn item(key: &str, kind: Kind, ids: Ids, files: &[&str]) -> Item {
+    let files = files.iter().map(|f| f.to_string()).collect();
+    Item {
+        key: key.into(), lib: 0, kind, title: key.into(), year: 2000, added: 1, thumb: String::new(), size: 5, video: String::new(), audio: String::new(),
+        channels: String::new(), plays: 0, last: 0, ids, files, link: None, why: String::new(), can_link: true,
+    }
+}
+
+#[test]
+fn only_links_a_folder_of_its_own() {
+    let id = Ids::default;
+    let v = [
+        item("own", Kind::Movie, id(), &["D:\\Movies\\Own (2000)\\a.mkv"]),
+        item("loose1", Kind::Movie, id(), &["D:\\Movies\\one.mkv"]),
+        item("loose2", Kind::Movie, id(), &["D:\\Movies\\two.mkv"]),
+        item("root", Kind::Movie, id(), &["E:\\film.mkv"]),
+        item("split", Kind::Movie, id(), &["D:\\A\\x.mkv", "D:\\B\\x.mkv"]),
+        item("show", Kind::Show, id(), &["D:\\TV\\Show\\Season 01\\a.mkv", "D:\\TV\\Show\\Specials\\b.mkv"]),
+        item("flat", Kind::Show, id(), &["D:\\TV\\Series of Events\\a.mkv"]),
+        item("bare", Kind::Show, id(), &["D:\\TV\\Season 1\\a.mkv"]),
+        item("none", Kind::Movie, id(), &[]),
+    ];
+    let got: Vec<String> = (0..v.len()).map(|n| own_folder(&v, n).map(|d| d.join("/")).unwrap_or_else(|_| "no".into())).collect();
+    assert_eq!(got, ["d/movies/own2000", "no", "no", "no", "no", "d/tv/show", "d/tv/seriesofevents", "no", "no"]);
+}
+
+#[test]
+fn links_titles() {
+    let (url, log) = serve(|m, p, h| {
+        let body = h.split("\r\n\r\n").nth(1).unwrap_or("");
+        match (m, p) {
+            (_, "/api/v3/system/status") => (200, r#"{"appName":"Radarr","version":"5.1"}"#.into()),
+            (_, "/api/v3/qualityprofile") => (200, r#"[{"id":1,"name":"Any"},{"id":4,"name":"HD-1080p"}]"#.into()),
+            (_, "/api/v3/rootfolder") => (200, r#"[{"path":"/films","unmappedFolders":[{"path":"/films/Own (2000)"},{"path":"/films/Bad"},{"path":"/films/Same"}]},{"path":"/b","unmappedFolders":[{"path":"/b/Same"}]}]"#.into()),
+            ("GET", "/api/v3/movie/lookup/tmdb?tmdbId=7") => (200, r#"{"title":"Ówn \"q\"","tmdbId":7,"id":0,"rootFolderPath":"x","folder":"y"}"#.into()),
+            ("GET", "/api/v3/movie/lookup/tmdb?tmdbId=8") => (200, r#"{"title":"Other","tmdbId":99}"#.into()),
+            ("POST", "/api/v3/movie") => {
+                let j = Json::parse(body).unwrap();
+                assert_eq!((j.get("path").text().as_str(), j.get("qualityProfileId").int(), j.get("title").text().as_str()), ("/films/Own (2000)", 4, "Ówn \"q\""));
+                assert_eq!((j.get("monitored"), j.get("addOptions").get("searchForMovie"), j.get("folder")), (&Json::Bool(false), &Json::Bool(false), &Json::Null));
+                (201, r#"{"id":55,"tmdbId":7}"#.into())
+            }
+            _ => (404, String::new()),
+        }
+    });
+    let s = Servers { radarr: srv(&url, "ak"), ..Default::default() };
+    let mut l = Linker::new(&s, Manager::Radarr, 0, false).unwrap();
+    let tmdb = |n| Ids { tmdb: n, ..Default::default() };
+    let v = [
+        item("a", Kind::Movie, tmdb(7), &["D:\\Movies\\Own (2000)\\a.mkv"]),
+        item("b", Kind::Movie, tmdb(8), &["D:\\Movies\\Bad\\a.mkv"]),
+        item("c", Kind::Movie, tmdb(7), &["D:\\Movies\\Same\\a.mkv"]),
+    ];
+    let mut add = |n: usize| l.add(&v[n], &own_folder(&v, n).unwrap(), false);
+    let k = add(0).unwrap();
+    assert_eq!((k.id, k.check_id), (55, 7));
+    assert!(add(0).unwrap_err().contains("can't see its folder"), "already used");
+    assert!(add(1).unwrap_err().contains("couldn't find it online"), "a different film came back");
+    assert!(add(2).unwrap_err().contains("more than one folder"));
+    assert_eq!(log.lock().unwrap().iter().filter(|l| l.starts_with("POST")).count(), 1);
+}
+
+#[test]
+fn links_anime_to_sonarr() {
+    let (url, _) = serve(|m, p, h| match (m, p) {
+        (_, "/api/v3/system/status") => (200, r#"{"appName":"Sonarr","version":"3.0.9"}"#.into()),
+        (_, "/api/v3/qualityprofile") => (200, r#"[{"id":1,"name":"Any"},{"id":2,"name":"SD"}]"#.into()),
+        (_, "/api/v3/languageprofile") => (200, r#"[{"id":3}]"#.into()),
+        (_, "/api/v3/rootfolder") => (200, r#"[{"unmappedFolders":[{"path":"D:\\Anime\\Show"}]}]"#.into()),
+        ("GET", "/api/v3/series/lookup?term=tvdb%3A5") => (200, r#"[{"tvdbId":6},{"tvdbId":5,"title":"Show"}]"#.into()),
+        ("POST", _) => {
+            let j = Json::parse(h.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let ok = j.get("seriesType").text() == "anime" && j.get("languageProfileId").int() == 3 && j.get("qualityProfileId").int() == 2 && j.get("path").text() == "D:\\Anime\\Show";
+            if ok { (400, r#"[{"errorMessage":"Disk is full"}]"#.into()) } else { (500, String::new()) }
+        }
+        _ => (404, String::new()),
+    });
+    let s = Servers { sonarr: srv(&url, "ak"), ..Default::default() };
+    let v = [item("s", Kind::Show, Ids { tvdb: 5, ..Default::default() }, &["D:\\Anime\\Show\\Season 1\\a.mkv"])];
+    let other = [item("s", Kind::Show, Ids { tvdb: 5, ..Default::default() }, &["E:\\Copy\\Show\\a.mkv"])];
+    let e = Linker::new(&s, Manager::Sonarr, 2, true).unwrap().add(&other[0], &own_folder(&other, 0).unwrap(), true).unwrap_err();
+    assert!(e.contains("can't see its folder"), "a copy on another drive");
+    let e = Linker::new(&s, Manager::Sonarr, 2, true).unwrap().add(&v[0], &own_folder(&v, 0).unwrap(), true).unwrap_err();
+    assert_eq!(e, "Sonarr refused it. Disk is full");
 }

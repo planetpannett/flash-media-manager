@@ -6,8 +6,9 @@ use crate::theme::{self, bold, Pal};
 use crate::update::{self, Release};
 use crate::{platform, widgets};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
-use fmm_core::api::{self, Server, Servers, Service};
-use fmm_core::model::{channel_rank, norm, Data, Item, Kind, Link};
+use crate::settings_view::anime_library;
+use fmm_core::api::{self, Linker, Server, Servers, Service};
+use fmm_core::model::{channel_rank, norm, own_folder, Data, Item, Kind, Link, Manager};
 use fmm_core::{log, util};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -58,6 +59,7 @@ enum Msg {
     Release(bool, Result<Option<Release>, String>),
     Installing(Result<(), String>),
     Deleted(String, Result<(), String>),
+    Linked(String, Result<Link, String>),
     DeleteDone,
 }
 
@@ -93,7 +95,9 @@ pub struct App {
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     ctx: egui::Context,
-    data: Data,
+    pub data: Data,
+    /// Titles being added to Sonarr or Radarr.
+    linking: HashSet<String>,
     loaded: bool,
     loading: Option<String>,
     show_settings: bool,
@@ -149,6 +153,7 @@ impl App {
             posters: Posters::new(&ctx),
             ctx,
             data: Data::default(),
+            linking: HashSet::new(),
             loaded: false,
             loading: None,
             show_settings: !ready,
@@ -195,7 +200,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        if self.loading.is_some() || self.deleting.is_some() {
+        if self.loading.is_some() || self.deleting.is_some() || !self.linking.is_empty() {
             return;
         }
         self.error.clear();
@@ -226,7 +231,7 @@ impl App {
     }
 
     pub fn save_connections(&mut self) {
-        if self.deleting.is_some() || self.loading.is_some() {
+        if self.deleting.is_some() || self.loading.is_some() || !self.linking.is_empty() {
             self.error = "Wait for the current job to finish, then save again.".into();
             return;
         }
@@ -344,6 +349,25 @@ impl App {
                     }
                     row.4 = Some(r);
                 }
+                Msg::Linked(key, r) => {
+                    self.linking.remove(&key);
+                    let Some(i) = self.data.items.iter_mut().find(|i| i.key == key) else { continue };
+                    match r {
+                        Ok(l) => {
+                            i.link = Some(l);
+                            i.why.clear();
+                            i.can_link = false;
+                            self.dirty = true;
+                        }
+                        Err(e) => {
+                            log::write(&format!("Couldn't link {}: {e}", i.title));
+                            if !self.error.is_empty() {
+                                self.error.push('\n');
+                            }
+                            self.error.push_str(&format!("Couldn't link {}: {e}.", i.title));
+                        }
+                    }
+                }
                 Msg::DeleteDone => {
                     if let Some(d) = &mut self.deleting {
                         d.over = true;
@@ -353,8 +377,41 @@ impl App {
         }
     }
 
+    /// Add titles to Sonarr or Radarr, using the choices in Settings.
+    fn start_link(&mut self, keys: Vec<String>) {
+        if self.loading.is_some() || self.deleting.is_some() {
+            return;
+        }
+        if self.linking.is_empty() {
+            self.error.clear();
+        }
+        let anime = anime_library(&self.settings.anime, &self.data.libraries);
+        let mut jobs = Vec::new();
+        for (n, i) in self.data.items.iter().enumerate() {
+            if i.can_link && i.link.is_none() && keys.contains(&i.key) && self.linking.insert(i.key.clone()) {
+                let is_anime = self.data.libraries.get(i.lib).is_some_and(|l| l.key == anime);
+                jobs.push((i.clone(), own_folder(&self.data.items, n), is_anime));
+            }
+        }
+        let s = self.settings.clone();
+        self.background(move |send| {
+            for (kind, m, quality, monitor) in
+                [(Kind::Movie, Manager::Radarr, s.radarr_quality, s.radarr_monitor), (Kind::Show, Manager::Sonarr, s.sonarr_quality, s.sonarr_monitor)]
+            {
+                let mut linker = None;
+                for (i, folder, anime) in jobs.iter().filter(|j| j.0.kind == kind) {
+                    let r = folder.clone().and_then(|f| {
+                        let l = linker.get_or_insert_with(|| Linker::new(&s.servers, m, quality, monitor));
+                        l.as_mut().map_err(|e| e.clone())?.add(i, &f, *anime)
+                    });
+                    send(Msg::Linked(i.key.clone(), r));
+                }
+            }
+        });
+    }
+
     fn start_delete(&mut self) {
-        if self.deleting.is_some() || self.loading.is_some() {
+        if self.deleting.is_some() || self.loading.is_some() || !self.linking.is_empty() {
             return;
         }
         let Some(picks) = self.asking.take() else { return };
@@ -571,7 +628,7 @@ impl App {
         let summary = if self.loaded { format!("{}{what}, using {}", titles(n), util::size(self.rows_size)) } else { String::new() };
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let busy = self.loading.is_some() || self.deleting.is_some();
+                let busy = self.loading.is_some() || self.deleting.is_some() || !self.linking.is_empty();
                 if ui.add_enabled_ui(!busy, |ui| widgets::primary(ui, &p, "Refresh")).inner.clicked() {
                     self.refresh();
                 }
@@ -713,6 +770,7 @@ impl App {
             ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0_f32, p.line));
 
             let n = self.rows.len();
+            let mut link = None;
             egui::ScrollArea::vertical().drag_to_scroll(false).auto_shrink([false, false]).show_rows(ui, row_h, n, |ui, range| {
                 for i in range {
                     let it = &self.data.items[self.rows[i]];
@@ -746,6 +804,18 @@ impl App {
                             Col::Last => {
                                 widgets::cell(ui, c, &last(it), f, if it.plays == 0 { p.accent_text } else { p.dim });
                             }
+                            Col::Manager if self.linking.contains(&it.key) => put("Linking…"),
+                            Col::Manager if it.can_link && it.link.is_none() => {
+                                let b = Rect::from_center_size(pos2(c.left() + 29.0, c.center().y), vec2(58.0, 26.0));
+                                let resp = ui.interact(b, egui::Id::new(("link", &it.key)), Sense::click());
+                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Link {}", it.title)));
+                                ui.painter().rect(b, 6.0, if resp.hovered() { p.on } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, p.accent_text));
+                                ui.painter().text(b.center(), Align2::CENTER_CENTER, "Link", bold(14.0), p.accent_text);
+                                let to = if it.kind == Kind::Movie { "Radarr" } else { "Sonarr" };
+                                if resp.on_hover_text(format!("{}. Click to add it to {to}", it.why)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    link = Some(it.key.clone());
+                                }
+                            }
                             Col::Manager => {
                                 put(manager(it));
                                 if !it.why.is_empty() && it.link.is_none() {
@@ -756,6 +826,9 @@ impl App {
                     }
                 }
             });
+            if let Some(k) = link {
+                self.start_link(vec![k]);
+            }
         });
     }
 
@@ -963,7 +1036,8 @@ impl App {
         let picked: Vec<&Item> = self.data.items.iter().filter(|i| self.selected.contains(&i.key)).collect();
         let stuck: Vec<&&Item> = picked.iter().filter(|i| i.link.is_none()).collect();
         let size = picked.iter().map(|i| i.size).sum();
-        let mut clear = false;
+        let can: Vec<String> = stuck.iter().filter(|i| i.can_link && !self.linking.contains(&i.key)).map(|i| i.key.clone()).collect();
+        let (mut clear, mut link) = (false, false);
         egui::Frame::none().fill(p.panel).stroke(Stroke::new(1.0_f32, p.line)).rounding(10.0).inner_margin(egui::Margin { left: 12.0, right: 8.0, top: 6.0, bottom: 6.0 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let g = ui.painter().layout_no_wrap(picked.len().to_string(), bold(15.0), theme::INK);
@@ -974,6 +1048,12 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     clear = widgets::plain(ui, &p, "Clear ticks").clicked();
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if !can.is_empty() {
+                            link = widgets::outline(ui, &p, &format!("Link {}", titles(can.len()))).clicked();
+                        } else if !self.linking.is_empty() {
+                            ui.spinner();
+                            ui.label(format!("Linking, {} to go", self.linking.len()));
+                        }
                         if let Some(first) = stuck.first() {
                             let same = stuck.iter().all(|i| i.why == first.why);
                             let why = if same && !first.why.is_empty() { first.why.as_str() } else { "not linked to Sonarr or Radarr" };
@@ -983,6 +1063,9 @@ impl App {
                 });
             });
         });
+        if link {
+            self.start_link(can);
+        }
         if clear {
             self.selected.clear();
         }

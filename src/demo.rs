@@ -47,11 +47,14 @@ pub fn data() -> Data {
                     ids: Ids::default(),
                     files: vec![],
                     why: if n == 13 { "Not in Radarr".into() } else { String::new() },
+                    can_link: n == 13,
                     link: (n != 13).then_some(Link { manager, id: 1, check_id: 1, size }),
                 }
             })
             .collect(),
         since: 1_650_000_000,
+        radarr_profiles: vec![(1, "Any".into()), (4, "HD-1080p".into())],
+        sonarr_profiles: vec![(1, "Any".into()), (4, "HD-1080p".into())],
         notes: vec![],
     }
 }

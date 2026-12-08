@@ -5,8 +5,17 @@ use crate::settings::{Mode, View};
 use crate::theme::{bold, hex, ACCENTS};
 use crate::{platform, update, widgets};
 use eframe::egui::{self, vec2, Color32, RichText, Sense, Stroke, Ui};
-use fmm_core::api::{Server, Service};
+use fmm_core::api::{pick_profile, Server, Service};
+use fmm_core::model::{Kind, Library};
 use fmm_core::log;
+
+/// The chosen anime library's key, or one with "anime" in its name, or "none".
+pub fn anime_library(chosen: &str, libs: &[Library]) -> String {
+    if !chosen.is_empty() {
+        return chosen.to_string();
+    }
+    libs.iter().find(|l| l.kind == Kind::Show && l.title.to_lowercase().contains("anime")).map_or("none".into(), |l| l.key.clone())
+}
 
 fn section(ui: &mut Ui, title: &str) {
     ui.label(RichText::new(title).font(bold(18.0)));
@@ -73,6 +82,9 @@ impl App {
         });
         rule(ui);
 
+        self.linking(ui);
+        rule(ui);
+
         section(ui, "Updates");
         widgets::switch(ui, &p, &mut self.settings.check_updates, "Check GitHub for updates when the app opens");
         ui.horizontal_wrapped(|ui| {
@@ -122,6 +134,54 @@ impl App {
         ui.add_space(20.0);
         if self.settings != before {
             self.save_settings();
+        }
+    }
+
+    /// What to use when a title is added to Sonarr or Radarr.
+    fn linking(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        section(ui, "Linking");
+        ui.label(RichText::new("Used when you press Link on a title. The location is wherever its files are now, and nothing is moved.").color(p.dim));
+        let s = &mut self.settings;
+        for (name, list, quality, monitor, label) in [
+            ("Radarr", &self.data.radarr_profiles, &mut s.radarr_quality, &mut s.radarr_monitor, "Monitor films when linked (Radarr may then download upgrades)"),
+            ("Sonarr", &self.data.sonarr_profiles, &mut s.sonarr_quality, &mut s.sonarr_monitor, "Monitor series when linked (Sonarr may then download episodes)"),
+        ] {
+            ui.add_space(2.0);
+            ui.label(RichText::new(name).font(bold(14.0)));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Quality").color(p.dim));
+                match pick_profile(list, *quality) {
+                    None => drop(ui.label(RichText::new(format!("Connect {name} and refresh to choose")).color(p.dim))),
+                    Some(now) => {
+                        let mut id = now.0;
+                        egui::ComboBox::from_id_salt(("quality", name)).width(220.0).selected_text(&now.1).show_ui(ui, |ui| {
+                            for (i, n) in list {
+                                ui.selectable_value(&mut id, *i, n);
+                            }
+                        });
+                        if id != now.0 {
+                            *quality = id;
+                        }
+                    }
+                }
+            });
+            widgets::switch(ui, &p, monitor, label);
+        }
+        let now = anime_library(&self.settings.anime, &self.data.libraries);
+        let mut pick = now.clone();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Anime library").color(p.dim));
+            let name = |k: &str| self.data.libraries.iter().find(|l| l.key == k).map_or("None".to_string(), |l| l.title.clone());
+            egui::ComboBox::from_id_salt("anime").width(220.0).selected_text(name(&now)).show_ui(ui, |ui| {
+                ui.selectable_value(&mut pick, "none".to_string(), "None");
+                for l in self.data.libraries.iter().filter(|l| l.kind == Kind::Show) {
+                    ui.selectable_value(&mut pick, l.key.clone(), &l.title);
+                }
+            });
+        });
+        if pick != now {
+            self.settings.anime = pick;
         }
     }
 

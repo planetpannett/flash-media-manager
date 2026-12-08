@@ -177,6 +177,24 @@ fn click_through() {
     s.tick("The Last Signal Box");
     assert_eq!(s.app.selected.len(), 2, "everything can be ticked");
     assert!(s.has("ticked, 65.4 GB") && s.has("1 can't be deleted from here: Not in Radarr") && s.has("Delete 1 title"));
+    // Linking: this one has no folder, so it's refused and says why
+    s.click("Link 1 title");
+    for _ in 0..50 {
+        if s.app.linking.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        s.step(vec![]);
+    }
+    assert!(s.has("Couldn't link The Last Signal Box: It doesn't have a folder of its own"));
+    s.click("Dismiss");
+    s.click("Link");
+    assert!(s.has("Couldn't link") || !s.app.linking.is_empty());
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(20));
+        s.step(vec![]);
+    }
+    s.click("Dismiss");
     s.click("Clear ticks");
     assert!(s.has("Delete titles") && !s.has("ticked, "));
     s.click("Delete titles");
@@ -228,7 +246,11 @@ fn click_through() {
     assert!(s.has("10 titles never watched"));
 
     // Settings
+    s.size.y = 1500.0;
     s.menu("Settings");
+    assert!(s.has("HD-1080p") && s.has("Monitor films when linked"));
+    s.click("Monitor films when linked (Radarr may then download upgrades)");
+    assert!(s.app.settings.radarr_monitor);
     s.click("Light");
     assert!(!s.app.pal.dark);
     s.click("Purple");

@@ -11,6 +11,12 @@ pub fn plain(ui: &mut Ui, p: &Pal, label: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(label).color(p.text)).fill(Color32::TRANSPARENT).min_size(vec2(0.0, 38.0)))
 }
 
+/// A button outlined in the accent colour.
+pub fn outline(ui: &mut Ui, p: &Pal, label: &str) -> Response {
+    let b = egui::Button::new(RichText::new(label).font(bold(14.0)).color(p.accent_text)).fill(Color32::TRANSPARENT);
+    ui.add(b.stroke(Stroke::new(1.0_f32, p.accent_text)).min_size(vec2(0.0, 38.0)))
+}
+
 pub fn danger(ui: &mut Ui, label: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(label).font(bold(14.0)).color(Color32::WHITE)).fill(DANGER).stroke(Stroke::NONE).min_size(vec2(0.0, 40.0)))
 }

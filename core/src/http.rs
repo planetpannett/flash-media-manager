@@ -55,9 +55,16 @@ fn shown(url: &str) -> &str {
 }
 
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], max_secs: u32) -> Result<Reply, String> {
+    send(method, url, headers, max_secs, None)
+}
+
+pub fn send(method: &str, url: &str, headers: &[(&str, &str)], max_secs: u32, json: Option<&str>) -> Result<Reply, String> {
     let mut cfg = format!("url = {}\nrequest = {}\n", quote(url)?, quote(method)?);
     for (k, v) in headers {
         cfg.push_str(&format!("header = {}\n", quote(&format!("{k}: {v}"))?));
+    }
+    if let Some(j) = json {
+        cfg.push_str(&format!("header = \"Content-Type: application/json\"\ndata-raw = {}\n", quote(j)?));
     }
     cfg.push_str(&format!(
         "silent\nshow-error\ngloboff\ncompressed\nproto = \"=http,https\"\nconnect-timeout = 8\nmax-time = {max_secs}\nwrite-out = \"\\n%{{http_code}}\"\n"

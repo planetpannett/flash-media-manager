@@ -69,6 +69,8 @@ pub struct Item {
     pub link: Option<Link>,
     /// Why there's no link, in words.
     pub why: String,
+    /// It could be added to Sonarr or Radarr.
+    pub can_link: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,6 +79,9 @@ pub struct Data {
     pub items: Vec<Item>,
     /// When Tautulli's history begins. 0 if it's empty.
     pub since: i64,
+    /// Quality profiles (ID and name) in Radarr and Sonarr.
+    pub radarr_profiles: Vec<(i64, String)>,
+    pub sonarr_profiles: Vec<(i64, String)>,
     /// Things that went wrong but didn't stop the load.
     pub notes: Vec<String>,
 }
@@ -115,7 +120,7 @@ pub fn read_guid(g: &str, ids: &mut Ids) {
     }
 }
 
-fn parts(p: &str) -> Vec<String> {
+pub(crate) fn parts(p: &str) -> Vec<String> {
     // Compared without punctuation: Windows drops the last dot of "S.W.A.T.", for one.
     p.split(['/', '\\'])
         .filter(|s| !s.is_empty())
@@ -165,6 +170,7 @@ pub fn link(items: &mut [Item], kind: Kind, arr: &[ArrItem]) {
     for (n, it) in items.iter_mut().enumerate().filter(|(_, i)| i.kind == kind) {
         it.link = None;
         it.why = String::new();
+        it.can_link = false;
         let m = main(&it.ids);
         if m == 0 && it.ids.imdb.is_empty() {
             it.why = format!("Plex has no {} ID for it", if kind == Kind::Movie { "TMDB" } else { "TVDB" });
@@ -173,6 +179,7 @@ pub fn link(items: &mut [Item], kind: Kind, arr: &[ArrItem]) {
         let found = if m > 0 { by_main.get(&m) } else { by_imdb.get(it.ids.imdb.as_str()) };
         let Some(a) = found else {
             it.why = format!("Not in {}", manager.name());
+            it.can_link = kind == Kind::Movie || m > 0;
             continue;
         };
         let q = same_files(a, it);
@@ -195,6 +202,35 @@ pub fn link(items: &mut [Item], kind: Kind, arr: &[ArrItem]) {
             }
         }
     }
+}
+
+/// "season01", "s02", "specials" and the like.
+fn is_season(d: &str) -> bool {
+    let number = |p: &str| d.strip_prefix(p).is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()));
+    matches!(d, "specials" | "special" | "extras") || ["season", "series", "staffel", "saison", "s"].iter().any(|p| number(p))
+}
+
+/// The folder that belongs to one title and nothing else. Sonarr and Radarr
+/// delete a title's whole folder, so a shared one must never be linked.
+pub fn own_folder(items: &[Item], n: usize) -> Result<Vec<String>, String> {
+    let it = &items[n];
+    let mut found: Option<Vec<String>> = None;
+    for f in &it.files {
+        let mut dir = parts(f);
+        dir.pop();
+        if it.kind == Kind::Show && dir.last().is_some_and(|d| is_season(d)) {
+            dir.pop();
+        }
+        match &found {
+            Some(d) if *d != dir => return Err("Its files are in more than one folder".into()),
+            _ => found = Some(dir),
+        }
+    }
+    let dir = found.filter(|d| d.len() > 1).ok_or("It doesn't have a folder of its own")?;
+    if items.iter().enumerate().any(|(k, i)| k != n && i.files.iter().any(|f| parts(f).starts_with(&dir))) {
+        return Err("It shares its folder with other titles, so it needs a folder of its own first".into());
+    }
+    Ok(dir)
 }
 
 /// One play from Tautulli's history.

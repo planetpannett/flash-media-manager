@@ -157,6 +157,7 @@ fn plex_item(m: &Json, lib: usize, kind: Kind) -> Item {
         files: md.files,
         link: None,
         why: String::new(),
+        can_link: false,
     }
 }
 
@@ -358,6 +359,134 @@ pub fn delete(servers: &Servers, l: &Link, block: bool) -> Result<(), String> {
     check(&arr(s, "DELETE", &format!("{}/{}?deleteFiles=true&{exclude}={block}", noun(l.manager), l.id))?)
 }
 
+// --------------------------------------------------------------- Linking
+
+/// Quality profiles: ID and name.
+fn profiles(s: &Server) -> Result<Vec<(i64, String)>, String> {
+    let j = parse(&arr(s, "GET", "qualityprofile")?)?;
+    Ok(j.arr().iter().map(|p| (p.get("id").int(), p.get("name").text())).filter(|p| p.0 > 0).collect())
+}
+
+/// The chosen profile, or the first 1080p one, or the first.
+pub fn pick_profile(list: &[(i64, String)], chosen: i64) -> Option<&(i64, String)> {
+    list.iter().find(|p| p.0 == chosen).or_else(|| list.iter().find(|p| p.1.contains("1080"))).or(list.first())
+}
+
+/// Adds titles that are already on the server to Sonarr or Radarr.
+pub struct Linker {
+    server: Server,
+    manager: Manager,
+    profile: i64,
+    monitored: bool,
+    /// Sonarr 3 needs one of these too.
+    language: i64,
+    /// Folders inside the root folders that nothing is using yet.
+    free: Vec<String>,
+}
+
+impl Linker {
+    pub fn new(servers: &Servers, manager: Manager, chosen: i64, monitored: bool) -> Result<Self, String> {
+        let server = match manager {
+            Manager::Radarr => servers.radarr.clone(),
+            Manager::Sonarr => servers.sonarr.clone(),
+        };
+        let version = arr_test(&server, manager)?;
+        let list = profiles(&server)?;
+        let profile = pick_profile(&list, chosen).ok_or("There are no quality profiles")?.0;
+        let language = if manager == Manager::Sonarr && version.starts_with("3.") {
+            parse(&arr(&server, "GET", "languageprofile")?)?.arr().first().map_or(1, |l| l.get("id").int())
+        } else {
+            0
+        };
+        let roots = parse(&arr(&server, "GET", "rootfolder")?)?;
+        let free = roots.arr().iter().flat_map(|r| r.get("unmappedFolders").arr()).map(|u| u.get("path").text()).filter(|p| !p.is_empty()).collect();
+        Ok(Self { server, manager, profile, monitored, language, free })
+    }
+
+    /// `folder` comes from `own_folder`.
+    pub fn add(&mut self, it: &Item, folder: &[String], anime: bool) -> Result<Link, String> {
+        let name = self.manager.name();
+        // Find the same folder as Sonarr or Radarr sees it: the same path, or
+        // else the only free folder with that name. Two Windows paths have to be
+        // the same, or a second copy on another drive could be linked instead.
+        let drive = |p: &str| p.as_bytes().get(1) == Some(&b':');
+        let local = it.files.iter().any(|f| drive(f));
+        let same: Vec<usize> = (0..self.free.len()).filter(|&n| parts(&self.free[n]) == folder).collect();
+        let named: Vec<usize> = (0..self.free.len()).filter(|&n| parts(&self.free[n]).last() == folder.last() && !(local && drive(&self.free[n]))).collect();
+        let at = match (same.as_slice(), named.as_slice()) {
+            ([n], _) | ([], [n]) => *n,
+            ([], []) => return Err(format!("{name} can't see its folder. Check that it's inside one of {name}'s root folders")),
+            _ => return Err(format!("{name} has more than one folder with that name")),
+        };
+        let path = self.free[at].clone();
+
+        let found = match self.manager {
+            Manager::Radarr if it.ids.tmdb > 0 => parse(&arr(&self.server, "GET", &format!("movie/lookup/tmdb?tmdbId={}", it.ids.tmdb))?)?,
+            Manager::Radarr => parse(&arr(&self.server, "GET", &format!("movie/lookup/imdb?imdbId={}", enc(&it.ids.imdb)))?)?,
+            Manager::Sonarr => {
+                let j = parse(&arr(&self.server, "GET", &format!("series/lookup?term=tvdb%3A{}", it.ids.tvdb))?)?;
+                j.arr().iter().find(|s| s.get("tvdbId").int() == it.ids.tvdb).cloned().unwrap_or(Json::Null)
+            }
+        };
+        let (check_id, right) = match self.manager {
+            Manager::Radarr if it.ids.tmdb > 0 => (found.get("tmdbId").int(), found.get("tmdbId").int() == it.ids.tmdb),
+            Manager::Radarr => (found.get("tmdbId").int(), !it.ids.imdb.is_empty() && found.get("imdbId").text() == it.ids.imdb),
+            Manager::Sonarr => (found.get("tvdbId").int(), it.ids.tvdb > 0),
+        };
+        if check_id <= 0 || !right {
+            return Err(format!("{name} couldn't find it online"));
+        }
+        if found.get("id").int() > 0 {
+            return Err(format!("It's already in {name}. Refresh to see it"));
+        }
+
+        let mut body = found;
+        if let Json::Obj(m) = &mut body {
+            m.remove("rootFolderPath");
+            m.remove("folder");
+        }
+        body.set("path", Json::str(&path));
+        body.set("qualityProfileId", Json::Num(self.profile as f64));
+        body.set("monitored", Json::Bool(self.monitored));
+        body.set("tags", Json::Arr(vec![]));
+        // Never search for anything: the files are already here.
+        let no = Json::Bool(false);
+        match self.manager {
+            Manager::Radarr => {
+                body.set("minimumAvailability", Json::str("released"));
+                let monitor = if self.monitored { "movieOnly" } else { "none" };
+                body.set("addOptions", Json::obj(&[("monitor", Json::str(monitor)), ("searchForMovie", no)]));
+            }
+            Manager::Sonarr => {
+                body.set("seasonFolder", Json::Bool(true));
+                body.set("seriesType", Json::str(if anime { "anime" } else { "standard" }));
+                if self.language > 0 {
+                    body.set("languageProfileId", Json::Num(self.language as f64));
+                }
+                let monitor = if self.monitored { "all" } else { "none" };
+                body.set(
+                    "addOptions",
+                    Json::obj(&[("monitor", Json::str(monitor)), ("searchForMissingEpisodes", no.clone()), ("searchForCutoffUnmetEpisodes", no)]),
+                );
+            }
+        }
+        let url = format!("{}/api/v3/{}", self.server.base(), noun(self.manager));
+        let r = http::send("POST", &url, &[("X-Api-Key", self.server.key.trim())], 180, Some(&body.write()))?;
+        if r.status == 400 {
+            // It explains what was wrong in a list.
+            let why = Json::parse(&r.text()).map(|j| j.arr().iter().map(|e| e.get("errorMessage").text()).collect::<Vec<_>>().join(". ")).unwrap_or_default();
+            return Err(format!("{name} refused it. {why}"));
+        }
+        let new = arr_item(&parse(&r)?);
+        if new.id <= 0 {
+            return Err(format!("{name} didn't confirm it was added"));
+        }
+        self.free.remove(at);
+        log::write(&format!("Linked {} to {name}, {path}", it.title));
+        Ok(Link { manager: self.manager, id: new.id, check_id, size: it.size })
+    }
+}
+
 // ------------------------------------------------------------- Everything
 
 /// Try one connection. Returns a short description of what answered.
@@ -408,7 +537,14 @@ pub fn load(s: &Servers, step: &dyn Fn(String)) -> Result<Data, String> {
         }
         step(format!("Reading {}", m.name()));
         match arr_list(server, m) {
-            Ok(list) => link(&mut data.items, kind, &list),
+            Ok(list) => {
+                link(&mut data.items, kind, &list);
+                let p = profiles(server).unwrap_or_default();
+                match m {
+                    Manager::Radarr => data.radarr_profiles = p,
+                    Manager::Sonarr => data.sonarr_profiles = p,
+                }
+            }
             Err(e) => {
                 unlinked(format!("{} couldn't be read", m.name()));
                 data.notes.push(format!("{}: {e}. Its titles can't be deleted until this is fixed.", m.name()));
