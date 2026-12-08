@@ -1,0 +1,93 @@
+# Builds Flash Media Manager on GitHub's Windows machines.
+# Every push: tests run and the installer is attached to the run under "Artifacts".
+# Pushing a tag like v1.0.0 also attaches it to that release.
+name: Build installer
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        shell: pwsh
+        run: |
+          cargo test --manifest-path core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo test -p flash-media-manager --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Build app and setup wizard
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $target = 'x86_64-pc-windows-msvc'
+          cargo build --release --target $target -p flash-media-manager
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:FMM_EXE = (Resolve-Path "target/$target/release/FlashMediaManager.exe").Path
+          cargo build --release --target $target -p flash-media-manager-setup
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/$target/release/FlashMediaManagerSetup.exe" "dist/FlashMediaManager-Setup-$version.exe"
+
+      - name: Install and uninstall it
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist/*.exe).FullName
+          $dir = "$env:ProgramFiles\Flash Media Manager"
+          $key = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FlashMediaManager'
+          $lnk = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Flash Media Manager.lnk"
+          foreach ($try in 'install', 'upgrade') {
+            $p = Start-Process $setup -ArgumentList '--quiet' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$try failed" }
+            foreach ($f in "$dir\FlashMediaManager.exe", "$dir\FlashMediaManagerSetup.exe", $key, $lnk) {
+              if (-not (Test-Path $f)) { throw "${try}: $f is missing" }
+            }
+          }
+          Start-Process "$dir\FlashMediaManagerSetup.exe" -ArgumentList '--uninstall', '--quiet' -Wait
+          Start-Sleep 8
+          foreach ($f in $dir, $key, $lnk) { if (Test-Path $f) { throw "Uninstall left $f" } }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: dist/*.exe
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*-Setup-*.exe
+
+  # Pictures of each screen with pretend data, for checking the design.
+  screens:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y xvfb libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libgtk-3-dev
+      - run: cargo clippy -p flash-media-manager
+      - run: |
+          cargo build -p flash-media-manager -p flash-media-manager-setup --features flash-media-manager/shots
+          mkdir shots
+          FMM_SHOTS=shots timeout 300 xvfb-run -a -s "-screen 0 1600x1000x24" target/debug/FlashMediaManager
+          ls shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: shots

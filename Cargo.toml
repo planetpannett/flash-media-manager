@@ -1,0 +1,35 @@
+[package]
+name = "flash-media-manager"
+version = "1.0.0"
+edition = "2021"
+description = "See what's never been watched on your Plex server, and clear it out"
+authors = ["Anthony Pannett"]
+build = "build.rs"
+publish = false
+
+[[bin]]
+name = "FlashMediaManager"
+path = "src/main.rs"
+
+[workspace]
+members = ["setup"]
+exclude = ["core"]
+
+[features]
+# Pretend data and automatic screenshots, for checking the design. Never in the installer.
+shots = []
+
+[dependencies]
+fmm-core = { path = "core" }
+eframe = "=0.29.1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

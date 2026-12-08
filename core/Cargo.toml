@@ -1,0 +1,11 @@
+[package]
+name = "fmm-core"
+version = "1.0.0"
+edition = "2021"
+description = "Talks to Plex, Tautulli, Sonarr and Radarr for Flash Media Manager"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[workspace]
