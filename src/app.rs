@@ -282,10 +282,10 @@ impl App {
         self.background(move |send| send(Msg::Release(asked, update::latest())));
     }
 
-    pub fn install_update(&mut self, url: String, name: String) {
+    pub fn install_update(&mut self, url: String, name: String, sha256: String) {
         self.checking = true;
         self.update_text = "Downloading the new version…".into();
-        self.background(move |send| send(Msg::Installing(update::install(&url, &name))));
+        self.background(move |send| send(Msg::Installing(update::install(&url, &name, &sha256))));
     }
 
     fn poll(&mut self) {

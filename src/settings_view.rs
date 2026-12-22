@@ -92,9 +92,9 @@ impl App {
             if ui.add_enabled_ui(!self.checking, |ui| widgets::primary(ui, &p, "Check for updates")).inner.clicked() {
                 self.check_updates(true);
             }
-            if let Some((url, name)) = self.release.as_ref().and_then(|r| r.installer.clone()) {
+            if let Some(((url, name), sha256)) = self.release.as_ref().and_then(|r| Some((r.installer.clone()?, r.sha256.clone()))) {
                 if ui.add_enabled_ui(!self.checking, |ui| widgets::plain(ui, &p, "Download and install")).inner.clicked() {
-                    self.install_update(url, name);
+                    self.install_update(url, name, sha256);
                 }
             }
         });

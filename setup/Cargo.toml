@@ -1,6 +1,6 @@
 [package]
 name = "flash-media-manager-setup"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Flash Media Manager installer"
 authors = ["Anthony Pannett"]
